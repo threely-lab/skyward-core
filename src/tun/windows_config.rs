@@ -72,7 +72,7 @@ impl Settings {
             Vec::new()
         } else if self.route_address.is_empty() {
             let mut defaults = vec!["0.0.0.0/1".parse().unwrap(), "128.0.0.0/1".parse().unwrap()];
-            if self.ipv6 { defaults.extend(["::/1".parse().unwrap(), "8000::/1".parse().unwrap()]); }
+            if self.ipv6 { defaults.extend(["::/1".parse::<IpNet>().unwrap(), "8000::/1".parse::<IpNet>().unwrap()]); }
             defaults
         } else {
             self.route_address.iter().filter(|ip| self.ipv6 || ip.addr().is_ipv4()).copied().collect()
