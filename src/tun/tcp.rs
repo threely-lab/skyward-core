@@ -735,8 +735,9 @@ impl<T: Read + Write + Send + 'static> TcpManager<T> {
                 // Backpressure: the manager may only hand the app one window
                 // of unacknowledged data, so a fast server and a slow app
                 // would otherwise pile bytes into from_net without bound.
-                // Stop reading until the queue drains below the cap.
-                let over_cap = from_net.len() > 256 * 1024;
+                // Bound each read to actual free space: ByteQueue::push drops
+                // any excess, and the queue can never grow past its cap.
+                let read_capacity = from_net.remaining_capacity().min(read_buf.len());
                 tokio::select! {
                     _ = cancel.notified() => { end_reason = "cancel"; break 'relay; }
                     _ = engine.close_signal.notified() => {
@@ -745,8 +746,8 @@ impl<T: Read + Write + Send + 'static> TcpManager<T> {
                         break 'relay;
                     }
                     _ = to_net.notified() => {}
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(50)), if over_cap => {}
-                    result = stream.read(&mut read_buf), if !over_cap => match result {
+                    _ = from_net.space_available(), if read_capacity == 0 => {}
+                    result = stream.read(&mut read_buf[..read_capacity]), if read_capacity > 0 => match result {
                         Ok(0) => {
                             end_reason = "remote_eof";
                             if down_counter.load(Ordering::Relaxed) == 0 {

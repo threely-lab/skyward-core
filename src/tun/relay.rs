@@ -19,6 +19,8 @@ use crate::adapter::BoxedStream;
 use crate::common::TargetAddr;
 use crate::tunnel::Engine;
 
+const QUEUE_CAPACITY: usize = 256 * 1024;
+
 /// Tracks the outbound relay session attached to each smoltcp TCP socket.
 pub struct SessionManager {
     sessions: std::collections::HashMap<SocketHandle, SessionBridges>,
@@ -114,6 +116,7 @@ fn endpoint_to_target(endpoint: smoltcp::wire::IpEndpoint) -> TargetAddr {
 pub struct ByteQueue {
     inner: Arc<Mutex<VecDeque<u8>>>,
     ready: Arc<Notify>,
+    space: Arc<Notify>,
 }
 
 impl ByteQueue {
@@ -121,15 +124,15 @@ impl ByteQueue {
         Self {
             inner: Arc::new(Mutex::new(VecDeque::new())),
             ready: Arc::new(Notify::new()),
+            space: Arc::new(Notify::new()),
         }
     }
 
     /// Push bytes. Returns false (dropping the tail) when the queue is at its
     /// cap, so a stalled outbound cannot grow the buffer without bound.
     pub fn push(&self, data: &[u8]) -> bool {
-        const CAP: usize = 256 * 1024;
         let mut queue = self.inner.lock().unwrap();
-        let room = CAP.saturating_sub(queue.len());
+        let room = QUEUE_CAPACITY.saturating_sub(queue.len());
         if room == 0 {
             return false;
         }
@@ -145,6 +148,10 @@ impl ByteQueue {
         let n = out.len().min(queue.len());
         for slot in out.iter_mut().take(n) {
             *slot = queue.pop_front().unwrap();
+        }
+        drop(queue);
+        if n > 0 {
+            self.space.notify_one();
         }
         n
     }
@@ -166,6 +173,14 @@ impl ByteQueue {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    pub fn remaining_capacity(&self) -> usize {
+        QUEUE_CAPACITY.saturating_sub(self.len())
+    }
+
+    pub async fn space_available(&self) {
+        self.space.notified().await;
     }
 
     pub async fn notified(&self) {

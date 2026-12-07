@@ -85,7 +85,8 @@ def transfer(url, proxy_args, expected_bytes, env):
     output = subprocess.check_output(
         ["curl", "--silent", "--show-error", "--fail", "--http1.1",
          "--output", os.devnull, "--write-out", "%{json}",
-         "--connect-timeout", "10", "--max-time", "600", *proxy_args, url],
+         "--connect-timeout", "10", "--max-time", "600",
+         "--speed-limit", "1", "--speed-time", "30", *proxy_args, url],
         text=True, env=env,
     )
     result = json.loads(output)
