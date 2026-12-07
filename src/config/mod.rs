@@ -39,6 +39,12 @@ pub struct Config {
     pub proxy_providers: HashMap<String, ProxyProviderDef>,
     pub rules: Vec<String>,
     pub dns: Option<DnsConfig>,
+    #[serde(rename = "geo-auto-update")]
+    pub geo_auto_update: bool,
+    #[serde(rename = "geo-update-interval")]
+    pub geo_update_interval: u64,
+    #[serde(rename = "geox-url")]
+    pub geox_url: HashMap<String, String>,
     /// User-defined proxy chains, materialised into cloned nodes + hidden
     /// groups by [Config::materialize_chains] at load time.
     #[serde(default)]
@@ -97,6 +103,9 @@ impl Default for Config {
             proxy_providers: HashMap::new(),
             rules: Vec::new(),
             dns: None,
+            geo_auto_update: true,
+            geo_update_interval: 24,
+            geox_url: HashMap::new(),
             chains: Vec::new(),
             chain_reports: Vec::new(),
         }

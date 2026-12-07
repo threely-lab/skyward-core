@@ -104,6 +104,7 @@ pub struct Engine {
     pub traffic: SharedTraffic,
     pub mode: RwLock<String>,
     pub geo: Arc<GeoData>,
+    pub geo_settings: std::sync::RwLock<crate::geo::maintenance::Settings>,
     pub providers: Arc<ProviderRegistry>,
     pub proxy_providers: Arc<ProxyProviderRegistry>,
     pub connections: Arc<ConnectionTracker>,
@@ -191,6 +192,7 @@ impl Engine {
             _ => vec![data_dir],
         };
         let geo = Arc::new(GeoData::load_from(&geo_dirs));
+        let geo_settings = std::sync::RwLock::new(crate::geo::maintenance::Settings::from(&config));
         log(format!("engine: geo done ({:?}) geoip={} geosite={} ({:?})",
             t0.elapsed(), geo.geoip.len(), geo.geosite.len(), t0.elapsed()));
         let providers = ProviderRegistry::load(&config, data_dir).await;
@@ -204,6 +206,7 @@ impl Engine {
             traffic,
             mode,
             geo,
+            geo_settings,
             providers,
             proxy_providers,
             connections,
@@ -240,6 +243,12 @@ impl Engine {
                 let mut resolved: Option<IpAddr> = None;
                 let mut attempted = false;
                 for rule in &self.rules.rules {
+                    if (self.geo.geoip.is_empty() || self.geo.geosite.is_empty())
+                        && (rule.missing_geo(&self.geo)
+                            || (rule.kind == crate::rules::RuleKind::RuleSet
+                                && self.providers.missing_geo(&rule.value, &self.geo))) {
+                        return "REJECT".to_string();
+                    }
                     // Match hostname and literal-IP entries first. A classical
                     // provider may contain both domain and IP entries; a domain
                     // hit should not wait for an unnecessary DNS query.

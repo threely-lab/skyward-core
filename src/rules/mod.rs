@@ -154,6 +154,14 @@ impl Rule {
             )
     }
 
+    pub fn missing_geo(&self, geo: &GeoData) -> bool {
+        match self.kind {
+            RuleKind::GeoIp => !self.value.eq_ignore_ascii_case("lan") && geo.geoip.is_empty(),
+            RuleKind::GeoSite => geo.geosite.is_empty(),
+            _ => false,
+        }
+    }
+
     pub fn matches(
         &self,
         addr: &TargetAddr,

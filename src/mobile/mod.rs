@@ -231,7 +231,16 @@ fn dispatch(data: &[u8]) -> Vec<u8> {
         #[cfg(windows)]
         "updateConfig" => handle_desktop_update_config(&call),
         #[cfg(not(windows))]
-        "updateConfig" => handle_setup_config(&call),
+        "updateConfig" => {
+            let result = handle_setup_config(&call);
+            let arguments = call.arguments.clone();
+            let _ = block_on(async move {
+                if let Some(engine) = crate::runtime_state::engine().await {
+                    crate::geo::maintenance::patch(&engine, &arguments);
+                }
+            });
+            result
+        },
         "quickSetup" => handle_quick_setup(&call),
         "message" => ok(&call.id, Value::Null),
         other => err(&call.id, "not_implemented", format!("unknown method: {}", other)),
@@ -1568,58 +1577,17 @@ fn handle_setup_config(call: &MethodCall) -> Vec<u8> {
     outcome
 }
 
-/// Download a GeoX resource and reload the active engine so its rules pick up
-/// the new geoip/geosite data. Returns an empty string on success.
 fn handle_update_geo_data(call: &MethodCall) -> Vec<u8> {
     let geo_type = call.arguments.as_str().unwrap_or("").to_string();
-    // The future reports whether the engine was actually reloaded, so the
-    // deferred listener reopen below only runs when a new engine exists.
     let future = async move {
-        let home = match home_dir() {
-            Some(h) => h,
-            None => return ("core home dir not set".to_string(), false),
-        };
-        match crate::geo::download_geo(&geo_type, &home).await {
-            Ok(n) => {
-                crate::jni::emit_log_event(&format!(
-                    "[rust-core] updateGeoData {} ok ({} bytes)",
-                    geo_type, n
-                ));
-                // Reload the engine so GEOIP/GEOSITE rules use the fresh data.
-                let path = crate::runtime_state::config_path().await;
-                if let Some(path) = path {
-                    let path = path.to_string_lossy().into_owned();
-                    if let Err(e) = crate::runtime_state::apply_config_from_path(&path, false).await {
-                        crate::jni::emit_log_event(&format!(
-                            "[rust-core] updateGeoData reload failed: {}",
-                            e
-                        ));
-                        (String::new(), false)
-                    } else {
-                        crate::jni::emit_log_event("[rust-core] updateGeoData engine reloaded");
-                        (String::new(), true)
-                    }
-                } else {
-                    (String::new(), false)
-                }
-            }
-            Err(e) => {
-                crate::jni::emit_log_event(&format!("[rust-core] updateGeoData {} failed: {}", geo_type, e));
-                (e, false)
-            }
-        }
+        let resource = crate::geo::Resource::parse(&geo_type)?;
+        let home = home_dir().ok_or("core home dir not set")?;
+        let engine = crate::runtime_state::engine().await.ok_or("no active config")?;
+        crate::geo::maintenance::request_update(engine, home, resource)
     };
     match block_on(future) {
-        Ok((message, reloaded)) => {
-            if reloaded {
-                if let Err(error) = maybe_open_deferred_listeners() {
-                    return ok(&call.id, json!(error));
-                }
-                start_rcx_watch();
-            }
-            ok(&call.id, Value::String(message))
-        }
-        Err(e) => ok(&call.id, Value::String(e)),
+        Ok(Ok(())) => ok(&call.id, json!("")),
+        Ok(Err(error)) | Err(error) => ok(&call.id, json!(error)),
     }
 }
 
@@ -1701,7 +1669,7 @@ fn handle_start_listener(call: &MethodCall) -> Vec<u8> {
 
 /// Reopen the inbound listeners after an engine install, when the App asked
 /// for them before a config existed. This is the single deferred-open point:
-/// every handler that installs a new engine (setupConfig, updateGeoData,
+/// every handler that installs a new engine (setupConfig,
 /// quickSetup's fallback engine) calls it instead of duplicating the check,
 /// so a config switch can neither leave the system proxy pointed at a dead
 /// port nor leave stale listeners bound after the ports changed.
@@ -1754,6 +1722,9 @@ fn open_inbound_listeners() -> Result<bool, String> {
                     return Err(error);
                 }
             }
+            if let Some(engine) = rt.block_on(crate::runtime_state::engine()) {
+                crate::geo::maintenance::start(engine);
+            }
             if count == 0 {
                 // A config that asks for ports but bound none leaves the
                 // system proxy pointing at a dead port. Report failure so the
@@ -1798,6 +1769,7 @@ fn stop_listener_tasks() {
 /// `shutdown` only flipped a flag, so long-lived connections kept flowing
 /// through the old engine and the route watch kept emitting events.
 pub(crate) fn shutdown_runtime() {
+    crate::geo::maintenance::stop();
     {
         let _guard = LISTENER_LOCK.lock().unwrap();
         stop_listener_tasks();
@@ -1820,6 +1792,8 @@ pub(crate) fn shutdown_runtime() {
 
 fn handle_stop_listener(call: &MethodCall) -> Vec<u8> {
     LISTENER_WANTED.store(false, Ordering::Relaxed);
+    crate::geo::maintenance::wait_for_vpn(true);
+    crate::geo::maintenance::stop();
     {
         let _guard = LISTENER_LOCK.lock().unwrap();
         stop_listener_tasks();

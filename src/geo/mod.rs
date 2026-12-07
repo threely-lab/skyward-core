@@ -6,6 +6,9 @@
 use std::fs;
 use std::net::IpAddr;
 use std::path::Path;
+use std::sync::RwLock;
+
+pub mod maintenance;
 
 use ipnet::IpNet;
 use regex::Regex;
@@ -21,22 +24,23 @@ pub enum DomainType {
 #[derive(Debug, Default)]
 pub struct GeoIpDatabase {
     /// (country code, CIDRs)
-    entries: Vec<(String, Vec<(IpAddr, u8)>)>,
+    entries: RwLock<Vec<(String, Vec<(IpAddr, u8)>)>>,
 }
 
 impl GeoIpDatabase {
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.entries.read().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.len() == 0
     }
 
     /// The country an IP belongs to, if the database covers it
     /// (the RCX exit vote; Go reads the same verdict from mmdb).
     pub fn lookup(&self, ip: IpAddr) -> Option<String> {
-        for (code, cidrs) in &self.entries {
+        let entries = self.entries.read().unwrap_or_else(|e| e.into_inner());
+        for (code, cidrs) in entries.iter() {
             for (base, prefix) in cidrs {
                 let network = IpNet::new(*base, *prefix);
                 if network.map(|n| n.contains(&ip)).unwrap_or(false) {
@@ -48,7 +52,7 @@ impl GeoIpDatabase {
     }
 
     pub fn contains(&self, country: &str, ip: IpAddr) -> bool {
-        self.entries.iter().any(|(code, cidrs)| {
+        self.entries.read().unwrap_or_else(|e| e.into_inner()).iter().any(|(code, cidrs)| {
             code.eq_ignore_ascii_case(country)
                 && cidrs.iter().any(|(base, prefix)| {
                     let network = IpNet::new(*base, *prefix);
@@ -61,21 +65,21 @@ impl GeoIpDatabase {
 #[derive(Debug, Default)]
 pub struct GeoSiteDatabase {
     /// (country code, (match type, value))
-    entries: Vec<(String, Vec<(DomainType, String)>)>,
+    entries: RwLock<Vec<(String, Vec<(DomainType, String)>)>>,
 }
 
 impl GeoSiteDatabase {
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.entries.read().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.len() == 0
     }
 
     pub fn matches(&self, country: &str, domain: &str) -> bool {
         let domain = domain.to_ascii_lowercase();
-        self.entries.iter().any(|(code, values)| {
+        self.entries.read().unwrap_or_else(|e| e.into_inner()).iter().any(|(code, values)| {
             if !code.eq_ignore_ascii_case(country) {
                 return false;
             }
@@ -99,51 +103,75 @@ pub struct GeoData {
     pub geosite: GeoSiteDatabase,
 }
 
-/// Download a GeoX resource into `dir` and return the number of bytes saved.
-/// `geo_type` is one of GEOIP / GEOSITE / MMDB / ASN (case-insensitive).
-pub async fn download_geo(geo_type: &str, dir: &Path) -> Result<usize, String> {
-    let (file, url): (&str, &str) = match geo_type.to_ascii_uppercase().as_str() {
-        "GEOIP" => (
-            "geoip.dat",
-            "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.dat",
-        ),
-        "GEOSITE" => (
-            "geosite.dat",
-            "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat",
-        ),
-        // MMDB/ASN are used by mihomo's rule engine but our minimal engine does
-        // not consume them; keep them working for API compatibility.
-        "MMDB" => (
-            "geoip.metadb",
-            "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb",
-        ),
-        "ASN" => (
-            "GeoLite2-ASN.mmdb",
-            "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/GeoLite2-ASN.mmdb",
-        ),
-        other => return Err(format!("unknown geo resource: {}", other)),
-    };
-    let bytes = crate::fetch::fetch_url_large(url)
-        .await
-        .map_err(|e| format!("download {}: {}", file, e))?;
-    if bytes.is_empty() {
-        return Err(format!("download {}: empty response", file));
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Resource { GeoIp, GeoSite }
+
+impl Resource {
+    const ALL: [Self; 2] = [Self::GeoIp, Self::GeoSite];
+
+    pub(crate) fn parse(name: &str) -> Result<Self, String> {
+        match name.to_ascii_uppercase().as_str() {
+            "GEOIP" => Ok(Self::GeoIp),
+            "GEOSITE" => Ok(Self::GeoSite),
+            _ => Err(format!("unsupported geo resource: {}", name)),
+        }
     }
-    // Validate the protobuf files before writing, so a truncated download
-    // cannot replace a good file and silently kill the rules.
-    if file == "geoip.dat" {
-        parse_geoip_list(&bytes).map_err(|e| format!("invalid geoip.dat: {}", e))?;
-    } else if file == "geosite.dat" {
-        parse_geosite_list(&bytes).map_err(|e| format!("invalid geosite.dat: {}", e))?;
+
+    fn name(self) -> &'static str {
+        match self { Self::GeoIp => "GEOIP", Self::GeoSite => "GEOSITE" }
     }
-    fs::create_dir_all(dir).map_err(|e| format!("create dir: {}", e))?;
-    fs::write(dir.join(file), &bytes).map_err(|e| format!("write {}: {}", file, e))?;
-    Ok(bytes.len())
+
+    fn file(self) -> &'static str {
+        match self { Self::GeoIp => "geoip.dat", Self::GeoSite => "geosite.dat" }
+    }
+
+    fn path(self, dir: &Path) -> std::path::PathBuf {
+        let legacy = dir.join(format!("{}.dat", self.name()));
+        let current = dir.join(self.file());
+        if current.is_file() || !legacy.is_file() { current } else { legacy }
+    }
+
+    fn loaded(self, geo: &GeoData) -> bool {
+        match self { Self::GeoIp => !geo.geoip.is_empty(), Self::GeoSite => !geo.geosite.is_empty() }
+    }
+
+    fn decode(self, bytes: &[u8]) -> Result<GeoData, String> {
+        let mut geo = GeoData::default();
+        match self {
+            Self::GeoIp => geo.geoip = parse_geoip_list(bytes)?,
+            Self::GeoSite => geo.geosite = parse_geosite_list(bytes)?,
+        }
+        if !self.loaded(&geo) { return Err(format!("empty {} database", self.name())); }
+        Ok(geo)
+    }
+
+    fn install(self, dir: &Path, bytes: &[u8], geo: &GeoData) -> Result<(), String> {
+        use std::io::Write;
+        let decoded = self.decode(bytes)?;
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let path = self.path(dir);
+        let temporary = dir.join(format!(".{}.{}.download", self.file(), rand::random::<u64>()));
+        let result = (|| -> std::io::Result<()> {
+            let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temporary, path)
+        })();
+        if let Err(error) = result {
+            let _ = fs::remove_file(&temporary);
+            return Err(error.to_string());
+        }
+        match self {
+            Self::GeoIp => *geo.geoip.entries.write().unwrap_or_else(|e| e.into_inner()) = decoded.geoip.entries.into_inner().unwrap_or_else(|e| e.into_inner()),
+            Self::GeoSite => *geo.geosite.entries.write().unwrap_or_else(|e| e.into_inner()) = decoded.geosite.entries.into_inner().unwrap_or_else(|e| e.into_inner()),
+        }
+        Ok(())
+    }
 }
 
 impl GeoData {
-    /// Load from `geoip.dat` / `geosite.dat` in `dir`. Missing or malformed
-    /// files are non-fatal: the corresponding rules simply never match.
+    /// Missing databases are filled by maintenance after the VPN is ready.
     pub fn load(dir: &Path) -> Self {
         Self::load_from(&[dir])
     }
@@ -153,27 +181,27 @@ impl GeoData {
     /// file's parent, so callers pass both as candidates.
     pub fn load_from(dirs: &[&Path]) -> Self {
         let mut data = Self::default();
-        let read = |name: &str| -> Option<Vec<u8>> {
+        let read = |resource: Resource| -> Option<GeoData> {
             for dir in dirs {
-                let legacy_name = format!("{}.dat", name.trim_end_matches(".dat").to_ascii_uppercase());
-                if let Ok(bytes) = fs::read(dir.join(name)).or_else(|_| fs::read(dir.join(legacy_name))) {
-                    tracing::info!("loaded {} from {}", name, dir.display());
-                    return Some(bytes);
+                for name in [resource.file().to_string(), format!("{}.dat", resource.name())] {
+                    if let Ok(bytes) = fs::read(dir.join(&name)) {
+                        match resource.decode(&bytes) {
+                            Ok(geo) => {
+                                tracing::info!("loaded {} from {}", name, dir.display());
+                                return Some(geo);
+                            }
+                            Err(error) => tracing::warn!("failed to parse {}: {}", name, error),
+                        }
+                    }
                 }
             }
             None
         };
-        if let Some(bytes) = read("geoip.dat") {
-            match parse_geoip_list(&bytes) {
-                Ok(db) => data.geoip = db,
-                Err(e) => tracing::warn!("failed to parse geoip.dat: {}", e),
-            }
+        if let Some(geo) = read(Resource::GeoIp) {
+            data.geoip = geo.geoip;
         }
-        if let Some(bytes) = read("geosite.dat") {
-            match parse_geosite_list(&bytes) {
-                Ok(db) => data.geosite = db,
-                Err(e) => tracing::warn!("failed to parse geosite.dat: {}", e),
-            }
+        if let Some(geo) = read(Resource::GeoSite) {
+            data.geosite = geo.geosite;
         }
         data
     }
@@ -209,6 +237,7 @@ impl<'a> Reader<'a> {
         loop {
             let byte = *self.data.get(self.pos).ok_or("truncated varint")?;
             self.pos += 1;
+            if shift == 63 && byte > 1 { return Err("varint overflow".into()); }
             value |= ((byte & 0x7f) as u64) << shift;
             if byte & 0x80 == 0 {
                 return Ok(value);
@@ -221,7 +250,7 @@ impl<'a> Reader<'a> {
     }
 
     fn bytes(&mut self) -> Result<&'a [u8], String> {
-        let len = self.varint()? as usize;
+        let len = usize::try_from(self.varint()?).map_err(|_| "length overflow")?;
         let end = self.pos.checked_add(len).ok_or("length overflow")?;
         let slice = self.data.get(self.pos..end).ok_or("truncated bytes field")?;
         self.pos = end;
@@ -243,24 +272,23 @@ enum Field<'a> {
 }
 
 fn next_field<'a>(r: &mut Reader<'a>) -> Result<Option<(u32, Field<'a>)>, String> {
-    if r.done() {
-        return Ok(None);
-    }
-    let tag = r.varint()?;
-    let number = (tag >> 3) as u32;
-    match tag & 0x07 {
-        0 => Ok(Some((number, Field::Varint(r.varint()?)))),
-        2 => Ok(Some((number, Field::Bytes(r.bytes()?)))),
-        1 => {
-            r.pos += 8;
-            next_field(r)
+    while !r.done() {
+        let tag = r.varint()?;
+        let number = u32::try_from(tag >> 3).map_err(|_| "invalid protobuf field")?;
+        if number == 0 || number > 0x1fff_ffff {
+            return Err("invalid protobuf field".into());
         }
-        5 => {
-            r.pos += 4;
-            next_field(r)
-        }
-        _ => Err(format!("unsupported protobuf wire type {}", tag & 0x07)),
+        let skip = match tag & 0x07 {
+            0 => return Ok(Some((number, Field::Varint(r.varint()?)))),
+            2 => return Ok(Some((number, Field::Bytes(r.bytes()?)))),
+            1 => 8,
+            5 => 4,
+            _ => return Err(format!("unsupported protobuf wire type {}", tag & 0x07)),
+        };
+        r.pos = r.pos.checked_add(skip).filter(|&end| end <= r.data.len())
+            .ok_or("truncated fixed-width protobuf field")?;
     }
+    Ok(None)
 }
 
 fn parse_geoip_list(data: &[u8]) -> Result<GeoIpDatabase, String> {
@@ -269,7 +297,7 @@ fn parse_geoip_list(data: &[u8]) -> Result<GeoIpDatabase, String> {
     while let Some((number, field)) = next_field(&mut r)? {
         if number == 1 {
             if let Field::Bytes(bytes) = field {
-                db.entries.push(parse_geoip(bytes)?);
+                db.entries.get_mut().unwrap().push(parse_geoip(bytes)?);
             }
         }
     }
@@ -289,17 +317,18 @@ fn parse_geoip(data: &[u8]) -> Result<(String, Vec<(IpAddr, u8)>), String> {
             _ => {}
         }
     }
+    if country.is_empty() || cidrs.is_empty() { return Err("empty GeoIP entry".into()); }
     Ok((country, cidrs))
 }
 
 fn parse_cidr(data: &[u8]) -> Result<(IpAddr, u8), String> {
     let mut r = Reader::new(data);
     let mut ip_bytes: &[u8] = &[];
-    let mut prefix = 0u8;
+    let mut prefix = 0u64;
     while let Some((number, field)) = next_field(&mut r)? {
         match (number, field) {
             (1, Field::Bytes(bytes)) => ip_bytes = bytes,
-            (2, Field::Varint(v)) => prefix = v as u8,
+            (2, Field::Varint(v)) => prefix = v,
             _ => {}
         }
     }
@@ -316,6 +345,8 @@ fn parse_cidr(data: &[u8]) -> Result<(IpAddr, u8), String> {
         }
         _ => return Err(format!("invalid IP length {}", ip_bytes.len())),
     };
+    let prefix = u8::try_from(prefix).map_err(|_| "invalid CIDR prefix")?;
+    IpNet::new(ip, prefix).map_err(|_| "invalid CIDR prefix")?;
     Ok((ip, prefix))
 }
 
@@ -325,7 +356,7 @@ fn parse_geosite_list(data: &[u8]) -> Result<GeoSiteDatabase, String> {
     while let Some((number, field)) = next_field(&mut r)? {
         if number == 1 {
             if let Field::Bytes(bytes) = field {
-                db.entries.push(parse_geosite(bytes)?);
+                db.entries.get_mut().unwrap().push(parse_geosite(bytes)?);
             }
         }
     }
@@ -345,6 +376,7 @@ fn parse_geosite(data: &[u8]) -> Result<(String, Vec<(DomainType, String)>), Str
             _ => {}
         }
     }
+    if country.is_empty() || domains.is_empty() { return Err("empty GeoSite entry".into()); }
     Ok((country, domains))
 }
 
@@ -412,6 +444,85 @@ mod tests {
         let mut out = varint(((number as u64) << 3) | 0);
         out.extend_from_slice(&varint(value));
         out
+    }
+
+    fn site_bytes(domain: &str) -> Vec<u8> {
+        let mut entry = field_varint(1, 2);
+        entry.extend_from_slice(&field_bytes(2, domain.as_bytes()));
+        let mut site = field_bytes(1, b"test");
+        site.extend_from_slice(&field_bytes(2, &entry));
+        field_bytes(1, &site)
+    }
+
+    #[test]
+    fn invalid_updates_preserve_cached_and_live_databases() {
+        let dir = std::env::temp_dir().join(format!("skyward-geo-update-{}", rand::random::<u64>()));
+        let geo = GeoData::default();
+        let previous = site_bytes("old.example");
+        Resource::GeoSite.install(&dir, &previous, &geo).unwrap();
+        for invalid in [Vec::new(), vec![0xff], vec![0x0a, 0x05, 1]] {
+            assert!(Resource::GeoSite.install(&dir, &invalid, &geo).is_err());
+            assert_eq!(fs::read(dir.join("geosite.dat")).unwrap(), previous);
+            assert!(geo.geosite.matches("test", "old.example"));
+        }
+        Resource::GeoSite.install(&dir, &site_bytes("new.example"), &geo).unwrap();
+        assert!(!geo.geosite.matches("test", "old.example"));
+        assert!(geo.geosite.matches("test", "www.new.example"));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn corrupt_lowercase_cache_does_not_hide_valid_legacy_data() {
+        let dir = std::env::temp_dir().join(format!("skyward-geo-legacy-{}", rand::random::<u64>()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("geosite.dat"), [0xff]).unwrap();
+        fs::write(dir.join("GEOSITE.dat"), site_bytes("cached.example")).unwrap();
+        assert!(GeoData::load(&dir).geosite.matches("test", "cached.example"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rejects_truncated_fields_and_out_of_range_prefixes() {
+        assert!(parse_geoip_list(&[0x09, 0]).is_err());
+        assert!(parse_geosite_list(&[0x0d, 0]).is_err());
+        assert!(parse_geoip_list(&[0, 0]).is_err());
+        let mut fixed = Vec::new();
+        for _ in 0..20_000 { fixed.extend_from_slice(&[0x15, 0, 0, 0, 0]); }
+        assert!(parse_geoip_list(&fixed).unwrap().is_empty());
+        for prefix in [33, 256, u64::MAX] {
+            let mut cidr = field_bytes(1, &[1, 2, 3, 0]);
+            cidr.extend_from_slice(&field_varint(2, prefix));
+            assert!(parse_cidr(&cidr).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_geo_blocks_dependent_routes_until_hot_install() {
+        use crate::common::{TargetAddr, TrafficStats};
+        let dir = std::env::temp_dir().join(format!("skyward-geo-routing-{}", rand::random::<u64>()));
+        let config = crate::config::Config::from_str("rules: ['DOMAIN,local.example,DIRECT', 'GEOSITE,test,DIRECT', 'MATCH,REJECT']").unwrap();
+        let engine = crate::tunnel::Engine::new(config, std::sync::Arc::new(TrafficStats::default()), &dir).await;
+        let local = TargetAddr::Domain("local.example".into(), 443);
+        let target = TargetAddr::Domain("www.ready.example".into(), 443);
+        assert_eq!(engine.decide(&local).await, "DIRECT");
+        assert_eq!(engine.decide(&target).await, "REJECT");
+        Resource::GeoSite.install(&dir, &site_bytes("ready.example"), &engine.geo).unwrap();
+        assert_eq!(engine.decide(&target).await, "DIRECT");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn geo_rules_in_classical_providers_cannot_fall_through() {
+        use crate::common::{TargetAddr, TrafficStats};
+        let dir = std::env::temp_dir().join(format!("skyward-geo-provider-{}", rand::random::<u64>()));
+        let config = crate::config::Config::from_str("rule-providers:\n  geo: {type: inline, behavior: classical, payload: ['GEOSITE,test']}\nrules: ['RULE-SET,geo,DIRECT', 'MATCH,DIRECT']").unwrap();
+        let engine = crate::tunnel::Engine::new(config, std::sync::Arc::new(TrafficStats::default()), &dir).await;
+        let target = TargetAddr::Domain("www.ready.example".into(), 443);
+        assert_eq!(engine.decide(&target).await, "REJECT");
+        Resource::GeoSite.install(&dir, &site_bytes("ready.example"), &engine.geo).unwrap();
+        assert_eq!(engine.decide(&target).await, "DIRECT");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

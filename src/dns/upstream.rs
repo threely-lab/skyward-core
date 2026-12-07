@@ -277,7 +277,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn doh_and_dot_reject_untrusted_certificates_without_plaintext_fallback() {
+    async fn encrypted_dns_and_downloads_reject_untrusted_certificates() {
         let cert = base64::engine::general_purpose::STANDARD.decode("MIIBWTCCAQugAwIBAgIUesYWyx4+i1F3m3tx3QspPCZ0LJkwBQYDK2VwMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDAeFw0yNjEyMDcxNTE4MzNaFw0zNjEyMDQxNTE4MzNaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDAqMAUGAytlcAMhAIw5mRp7ZthJwkiW3DIW6AkAAMMDYncf53WZfLp3Y9f6o28wbTAdBgNVHQ4EFgQU233CZXcfClGbP/v+DkA/duRhbQcwHwYDVR0jBBgwFoAU233CZXcfClGbP/v+DkA/duRhbQcwDwYDVR0TAQH/BAUwAwEB/zAaBgNVHREEEzARhwR/AAABgglsb2NhbGhvc3QwBQYDK2VwA0EAKPQZh3TjeGOU1YHU4mJugiAcSzxdVwPwz8AA6cMMGWeUMxgDv5B3w2r1h5Y+K5ozh4jn5UiMMrI737qYc74xAg==").unwrap();
         // Self-signed localhost fixture; this private key is used only by the test server.
         let key = base64::engine::general_purpose::STANDARD
@@ -290,7 +290,7 @@ mod tests {
                 rustls::pki_types::PrivatePkcs8KeyDer::from(key).into(),
             )
             .unwrap();
-        for scheme in ["tls", "https"] {
+        for scheme in ["tls", "https", "download"] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config.clone()));
@@ -298,10 +298,11 @@ mod tests {
                 let (stream, _) = listener.accept().await.unwrap();
                 assert!(acceptor.accept(stream).await.is_err());
             });
-            let error = query(&format!("{scheme}://{addr}/"), "example.com", 1)
-                .await
-                .err()
-                .unwrap();
+            let error = if scheme == "download" {
+                crate::fetch::fetch_url(&format!("https://{addr}/")).await.err().unwrap()
+            } else {
+                query(&format!("{scheme}://{addr}/"), "example.com", 1).await.err().unwrap()
+            };
             assert!(
                 error.to_string().contains("certificate"),
                 "{scheme}: {error}"

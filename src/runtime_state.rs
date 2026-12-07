@@ -29,13 +29,26 @@ pub fn core_epoch() -> u64 {
     CORE_EPOCH.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+pub(crate) fn bump_geo_epoch() {
+    CORE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub async fn engine() -> Option<Arc<Engine>> {
     ENGINE.read().await.clone()
+}
+
+pub(crate) async fn install_geo(engine: &Engine, home: &std::path::Path, resource: crate::geo::Resource, bytes: &[u8], generation: u64, url: &str) -> Result<(), String> {
+    let active = ENGINE.read().await;
+    if !active.as_ref().is_some_and(|active| std::ptr::eq(active.as_ref(), engine)) {
+        return Err("config changed during Geo download; retry".into());
+    }
+    crate::geo::maintenance::install_current(engine, home, resource, bytes, generation, url)
 }
 
 /// Build an engine from a config and install it as the active one.
 pub async fn apply_config(config: Config, config_path: PathBuf, data_dir: PathBuf) -> Arc<Engine> {
     let engine = Arc::new(Engine::new(config, traffic(), &data_dir).await);
+    crate::geo::maintenance::stop();
     if let Some(previous) = ENGINE.write().await.replace(engine.clone()) {
         previous.providers.stop_refresh();
     }
@@ -46,6 +59,7 @@ pub async fn apply_config(config: Config, config_path: PathBuf, data_dir: PathBu
 
 /// Install an already-built engine (used on first startup / fallback).
 pub async fn set_engine(engine: Arc<Engine>) {
+    crate::geo::maintenance::stop();
     if let Some(previous) = ENGINE.write().await.replace(engine) {
         previous.providers.stop_refresh();
     }
@@ -219,8 +233,8 @@ pub async fn apply_config_from_path(path: &str, skip_routes: bool) -> Result<(),
     // Do not download GeoX files while setupConfig is waiting for the engine.
     // At this point startTun has not installed Android's protect() callback,
     // so the download socket can be routed back into the VPN and stall startup.
-    // Existing local files are still loaded by Engine::new; downloading remains
-    // available through the explicit updateGeoData API after the VPN is up.
+    // Existing local files are loaded by Engine::new; maintenance starts once
+    // the listener/TUN lifecycle has installed the socket protection callback.
 
     log("apply_config: building engine...");
     apply_config(config, config_path, data_dir).await;

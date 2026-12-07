@@ -376,6 +376,14 @@ impl ProviderRegistry {
         self.providers.read().unwrap().get(name).map(|p| p.needs_resolve(addr)).unwrap_or(false)
     }
 
+    pub fn missing_geo(&self, name: &str, geo: &GeoData) -> bool {
+        self.providers.read().unwrap().get(name).is_some_and(|provider| {
+            provider.entries.iter().any(|entry| {
+                matches!(entry, Entry::Classical(rule) if rule.missing_geo(geo))
+            })
+        })
+    }
+
     pub fn names(&self) -> Vec<String> {
         let mut names: Vec<String> = self.providers.read().unwrap().keys().cloned().collect();
         names.sort();

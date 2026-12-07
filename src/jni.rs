@@ -381,6 +381,9 @@ pub extern "system" fn Java_com_follow_clash_core_mobile_Mobile_startListener(
     _class: JObject,
 ) {
     guarded(|| {
+        // Native service startup reaches this after TUN protection is installed,
+        // or after proxy-only mode starts, including launches without Flutter.
+        crate::geo::maintenance::wait_for_vpn(false);
         let _ = mobile::invoke(br#"{"method":"startListener"}"#);
     }, ());
 }
@@ -406,6 +409,8 @@ pub extern "system" fn Java_com_follow_clash_core_mobile_Mobile_stopTun(
 /// Shared teardown used by the JNI stopTun entry and by core shutdown.
 pub fn stop_tun() {
     let _guard = lock(&TUN_START_LOCK);
+    crate::geo::maintenance::wait_for_vpn(true);
+    crate::geo::maintenance::stop();
     // Only take the session under the lock; the blocking join happens after
     // it is released so a stuck old task cannot hold TUN_SESSION hostage.
     let previous = lock(&TUN_SESSION).take();
@@ -432,6 +437,10 @@ fn finish_tun(rt: &tokio::runtime::Runtime, session: TunSession) {
             emit_log_event("[rust-core] stopTun: TUN task did not exit in 2s, aborting it");
         }
     }
+}
+
+pub fn protect_ready() -> bool {
+    !cfg!(target_os = "android") || lock(&TUN_HANDLER).is_some()
 }
 
 #[no_mangle]
@@ -516,6 +525,7 @@ fn start_tun_inner(
                 finish_tun(rt, previous);
             }
             *lock(&TUN_HANDLER) = Some(handler);
+            crate::geo::maintenance::start(engine.clone());
             let cancel = Arc::new(tokio::sync::Notify::new());
             let stop = cancel.clone();
             let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
