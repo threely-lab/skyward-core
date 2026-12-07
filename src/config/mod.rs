@@ -394,6 +394,13 @@ impl Default for DnsConfig {
 
 impl Config {
     pub fn from_str(s: &str) -> anyhow::Result<Self> {
+        #[cfg(windows)]
+        {
+            let value: serde_yaml::Value = serde_yaml::from_str(s)?;
+            if value.get("tun").and_then(|tun| tun.get("enable")).and_then(serde_yaml::Value::as_bool) == Some(true) {
+                anyhow::bail!("Windows Rust core supports system proxy only; disable TUN in network settings");
+            }
+        }
         let mut cfg: Config = serde_yaml::from_str(s)?;
         cfg.validate()?;
         cfg.materialize_chains();

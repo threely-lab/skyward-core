@@ -402,6 +402,7 @@ impl WireguardOutbound {
         };
         let socket = tokio::net::UdpSocket::bind(bind).await?;
         #[cfg(unix)]
+        #[cfg(target_os = "android")]
         crate::jni::protect_fd(std::os::fd::AsRawFd::as_raw_fd(&socket));
         socket.connect(addr).await?;
         let state = Arc::new(WgState {

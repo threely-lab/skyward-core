@@ -34,26 +34,15 @@ fn now_millis() -> i64 {
 /// "today" by the device UTC offset.
 fn local_hour_start_ms(now_ms: i64) -> i64 {
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    let mut t = (now_ms / 1000) as libc::time_t;
-    if unsafe { libc::localtime_r(&mut t, &mut tm) }.is_null() {
+    let t = (now_ms / 1000) as libc::time_t;
+    #[cfg(unix)]
+    let failed = unsafe { libc::localtime_r(&t, &mut tm) }.is_null();
+    #[cfg(windows)]
+    let failed = unsafe { libc::localtime_s(&mut tm, &t) } != 0;
+    if failed {
         return (now_ms / 3_600_000) * 3_600_000;
     }
-    // `timegm` reads the tm fields as UTC. To turn a local hour into epoch
-    // millis, compute the device's UTC offset first, then subtract it from
-    // the hour interpreted as UTC.
-    let mut as_utc = tm;
-    as_utc.tm_isdst = -1;
-    let as_utc_t = unsafe { libc::timegm(&mut as_utc) };
-    let mut hour = tm;
-    hour.tm_min = 0;
-    hour.tm_sec = 0;
-    hour.tm_isdst = -1;
-    let hour_as_utc = unsafe { libc::timegm(&mut hour) };
-    if as_utc_t < 0 || hour_as_utc < 0 {
-        return (now_ms / 3_600_000) * 3_600_000;
-    }
-    let offset = as_utc_t - t;
-    ((hour_as_utc - offset) as i64) * 1000
+    (t as i64 - i64::from(tm.tm_min) * 60 - i64::from(tm.tm_sec)) * 1000
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

@@ -7,6 +7,7 @@
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+#[cfg(target_os = "android")]
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::time::Duration;
@@ -55,6 +56,7 @@ pub async fn connect_tcp(addr: SocketAddr) -> io::Result<BoxedStream> {
     } else {
         TcpSocket::new_v6()?
     };
+    #[cfg(target_os = "android")]
     crate::jni::protect_fd(socket.as_raw_fd());
     let stream = socket
         .connect(addr)
@@ -102,6 +104,7 @@ pub async fn dns_query(server: SocketAddr, name: &str, qtype: u16) -> io::Result
     } else {
         UdpSocket::bind(("[::]", 0)).await?
     };
+    #[cfg(target_os = "android")]
     crate::jni::protect_fd(socket.as_raw_fd());
     socket.connect(server).await?;
 

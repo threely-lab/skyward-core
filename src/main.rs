@@ -1,3 +1,5 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -6,6 +8,7 @@ use skyward_core::common::{TrafficStats, VERSION};
 use skyward_core::config::{Config, Overrides};
 use skyward_core::tunnel::Engine;
 use skyward_core::AppState;
+#[cfg(unix)]
 use tokio::signal::unix::{signal, SignalKind};
 
 #[derive(Default)]
@@ -74,6 +77,15 @@ fn default_config_path(args: &Args) -> PathBuf {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    #[cfg(windows)]
+    if let Some(address) = std::env::args().nth(1).filter(|arg| arg.starts_with(r"\\.\pipe\")) {
+        use tracing_subscriber::prelude::*;
+        tracing_subscriber::registry()
+            .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+            .with(skyward_core::mobile::log_bridge::AppLogLayer)
+            .init();
+        return skyward_core::desktop::run(&address).await;
+    }
     let args = parse_args()?;
     if args.help {
         print_help();
@@ -112,14 +124,17 @@ async fn main() -> anyhow::Result<()> {
 
     let _listener_handles = skyward_core::spawn_listeners(state.clone()).await;
 
+    #[cfg(unix)]
     let mut hup = signal(SignalKind::hangup())?;
+    #[cfg(not(unix))]
+    let mut hup = ();
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
                 tracing::info!("shutting down");
                 break;
             }
-            _ = hup.recv() => {
+            _ = reload_signal(&mut hup) => {
                 if let Err(e) = state.reload().await {
                     tracing::error!("reload failed: {}", e);
                 }
@@ -127,4 +142,14 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(unix)]
+async fn reload_signal(hup: &mut tokio::signal::unix::Signal) {
+    hup.recv().await;
+}
+
+#[cfg(not(unix))]
+async fn reload_signal(_hup: &mut ()) {
+    std::future::pending::<()>().await;
 }

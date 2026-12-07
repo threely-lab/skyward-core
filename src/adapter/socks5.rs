@@ -185,6 +185,7 @@ impl Outbound for Socks5Outbound {
         } else {
             tokio::net::UdpSocket::bind("[::]:0").await?
         };
+        #[cfg(target_os = "android")]
         crate::jni::protect_fd(std::os::fd::AsRawFd::as_raw_fd(&socket));
         socket.connect(relay).await?;
         Ok(Box::new(SocksPacketConn {

@@ -1,6 +1,24 @@
 //! Inbound listeners: SOCKS5 (RFC 1928), HTTP proxy and Linux transparent proxy.
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod transparent;
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub mod transparent {
+    use super::*;
+
+    pub async fn bind_redir(_port: u16) -> io::Result<TcpListener> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "REDIRECT requires Linux"))
+    }
+
+    pub async fn bind_tproxy(_port: u16) -> io::Result<TcpListener> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "TPROXY requires Linux"))
+    }
+
+    pub async fn serve_redir(_listener: TcpListener, _state: Arc<AppState>) {}
+
+    pub async fn serve_tproxy(_listener: TcpListener, _state: Arc<AppState>) {}
+}
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};

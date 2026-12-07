@@ -161,6 +161,7 @@ impl TuicOutbound {
         };
         let socket = std::net::UdpSocket::bind(bind)?;
         #[cfg(unix)]
+        #[cfg(target_os = "android")]
         crate::jni::protect_fd(std::os::fd::AsRawFd::as_raw_fd(&socket));
         socket.set_nonblocking(true)?;
         let endpoint = quinn::Endpoint::new(

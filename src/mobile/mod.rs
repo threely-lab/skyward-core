@@ -228,6 +228,9 @@ fn dispatch(data: &[u8]) -> Vec<u8> {
         "getChainReport" => handle_get_chain_reports(&call),
         "inspectChain" => handle_inspect_chain(&call),
         "setupConfig" => handle_setup_config(&call),
+        #[cfg(windows)]
+        "updateConfig" => handle_desktop_update_config(&call),
+        #[cfg(not(windows))]
         "updateConfig" => handle_setup_config(&call),
         "quickSetup" => handle_quick_setup(&call),
         "message" => ok(&call.id, Value::Null),
@@ -1317,6 +1320,35 @@ fn merge_base_to_running_config(profile_path: &str, overlay: &str) -> Result<Str
         target.display()
     ));
     Ok(target.to_string_lossy().into_owned())
+}
+
+#[cfg(windows)]
+fn handle_desktop_update_config(call: &MethodCall) -> Vec<u8> {
+    if call.arguments.get("tun").and_then(|tun| tun.get("enable")).and_then(Value::as_bool) == Some(true) {
+        return ok(&call.id, json!("Windows Rust core supports system proxy only; disable TUN in network settings"));
+    }
+    let current = block_on(async {
+        let path = crate::runtime_state::config_path().await?;
+        let engine = crate::runtime_state::engine().await?;
+        let selected: serde_json::Map<String, Value> = engine.outbounds.groups.iter()
+            .filter_map(|(name, group)| group.selected().map(|selected| (name.clone(), json!(selected))))
+            .collect();
+        Some((path, selected))
+    });
+    let (path, selected) = match current {
+        Ok(Some(current)) => current,
+        Ok(None) => return ok(&call.id, json!("")),
+        Err(error) => return ok(&call.id, json!(error)),
+    };
+    let overlay = match serde_yaml::to_string(&call.arguments) {
+        Ok(overlay) => overlay,
+        Err(error) => return ok(&call.id, json!(error.to_string())),
+    };
+    handle_setup_config(&MethodCall {
+        id: call.id.clone(),
+        method: "setupConfig".into(),
+        arguments: json!({"base": {"path": path, "overlay": overlay}, "selected-map": selected}),
+    })
 }
 
 fn handle_setup_config(call: &MethodCall) -> Vec<u8> {

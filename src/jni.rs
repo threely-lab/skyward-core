@@ -224,6 +224,8 @@ fn fire_result(
 /// Emit an event to the registered listener by attaching the current thread.
 /// Used by the tunnel/hub to push logs, delays and traffic events.
 pub fn emit_event_json(event: &str) {
+    #[cfg(windows)]
+    crate::desktop::emit_event(event);
     let Some(vm) = vm() else { return };
     let listener = EVENT_LISTENER.lock().ok().and_then(|g| g.clone());
     let Some(listener) = listener else { return };
@@ -448,6 +450,7 @@ pub extern "system" fn Java_com_follow_clash_core_mobile_Mobile_startTun(
 
 /// The body of `startTun`, split out so the JNI export itself stays a thin
 /// guarded wrapper. Returns JNI_TRUE once the TUN reader is live.
+#[cfg(unix)]
 fn start_tun_inner(
     env: &mut JNIEnv,
     fd: jint,
@@ -540,6 +543,19 @@ fn start_tun_inner(
             JNI_FALSE
         }
     }
+}
+
+#[cfg(not(unix))]
+fn start_tun_inner(
+    _env: &mut JNIEnv,
+    _fd: jint,
+    _handler: JObject,
+    _stack: JString,
+    _address: JString,
+    _dns: JString,
+    _options: JString,
+) -> jboolean {
+    JNI_FALSE
 }
 
 fn traffic_json(total: bool) -> String {

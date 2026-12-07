@@ -29,6 +29,33 @@ permissions:
   contents: read
 
 jobs:
+  windows:
+    name: Windows Rust x64
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-rust-x64
+      - name: Test desktop framing and traffic history
+        run: |
+          cargo test --locked --lib desktop::
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked --lib mobile::traffic_history::
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Build Windows Rust core
+        run: cargo build --locked --release --bin skyward-core
+      - name: Verify named pipe, lifecycle and HTTP/SOCKS proxy
+        run: python scripts/windows_smoke.py target/release/skyward-core.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: skyward-core-rust-windows-x64
+          path: target/release/skyward-core.exe
+          if-no-files-found: error
+          retention-days: 30
+
   build:
     name: build & test (ubuntu-latest)
     runs-on: ubuntu-latest

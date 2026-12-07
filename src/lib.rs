@@ -5,6 +5,8 @@ pub mod alloc;
 pub mod common;
 pub mod config;
 pub mod dns;
+#[cfg(windows)]
+pub mod desktop;
 pub mod ffi;
 pub mod fake_ip;
 pub mod fetch;

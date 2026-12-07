@@ -81,7 +81,7 @@ impl<'a> Stack<'a> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::tun::TunDevice;

@@ -464,6 +464,7 @@ impl Outbound for ShadowsocksOutbound {
                     continue;
                 }
             };
+            #[cfg(target_os = "android")]
             crate::jni::protect_fd(std::os::fd::AsRawFd::as_raw_fd(&socket));
             match socket.connect(addr).await {
                 Ok(()) => {
