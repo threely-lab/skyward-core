@@ -62,7 +62,7 @@ fn print_help() {
     println!("      --mixed-port <PORT>        override mixed-port");
     println!("      --external-controller <A>  override external-controller");
     #[cfg(unix)]
-    println!("      --bench-tun-fd <FD>      attach a TUN fd (benchmark only)");
+    println!("      --bench-tun-fd <FD>        attach a TUN fd (benchmark only)");
     println!("\nENV:");
     println!("  RUST_LOG                       tracing filter (default: info)");
     println!("  SKYWARD_HOME                   default configuration directory");

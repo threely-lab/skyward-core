@@ -1,15 +1,12 @@
 name: rust-benchmark
 
-# What the Rust core costs, measured on one machine: the client, the core and
-# the target all live here, so the number is the core's own capacity and
-# nothing else. Same shape as the Go kernel's benchmark workflow, so the two
-# medians can be read side by side.
+# Single-connection loopback capacity, with a local HTTP CONNECT node just
+# like the Go benchmark. Plaintext only: do not claim encrypted-node speeds.
 #
-# Two paths, measured in the same run:
-#   proxy  straight into the mixed inbound, no tunnel device (relay path)
-#   tun    through a real TUN device and the core's own TCP stack
+# baseline measures the harness without the core. proxy and tun both verify
+# full payload length, node connection count and core download counters.
 #
-# The verdict is the median of nine measured transfers after one warm-up.
+# The verdict is the median of all transfers after the discarded warm-up.
 # cv and spread are printed; an unstable run must be repeated, not quoted.
 
 on:
@@ -46,7 +43,7 @@ env:
 
 jobs:
   benchmark:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -59,53 +56,95 @@ jobs:
         with:
           workspaces: . -> target
 
+      - name: Test the Rust core and benchmark peer
+        run: cargo test --locked --all-targets
+
       - name: Build the Rust core
-        run: cargo build --locked --release --bin skyward-core
+        run: cargo build --locked --release --bin skyward-core --example benchmark_peer
+
+      - name: Record the source and runner
+        run: |
+          mkdir -p "$RUNNER_TEMP/rust-benchmark"
+          {
+            git rev-parse HEAD
+            uname -a
+            lscpu
+            rustc --version --verbose
+            python3 --version
+            curl --version
+            sha256sum target/release/skyward-core target/release/examples/benchmark_peer
+            printf 'size=%s MiB runs=%s warmup=%s\n' "$BENCH_SIZE" "$BENCH_RUNS" "$BENCH_WARMUP"
+          } | tee "$RUNNER_TEMP/rust-benchmark/environment.log"
+
+      - name: Measure the harness baseline
+        run: |
+          set -euo pipefail
+          python3 -u scripts/rust_bench.py \
+            --core "$PWD/target/release/skyward-core" \
+            --peer "$PWD/target/release/examples/benchmark_peer" \
+            --mode baseline --size "$BENCH_SIZE" --runs "$BENCH_RUNS" \
+            --warmup "$BENCH_WARMUP" \
+            --output "$RUNNER_TEMP/rust-benchmark/baseline.json" \
+            2>&1 | tee "$RUNNER_TEMP/rust-benchmark/baseline.log"
 
       - name: Measure the relay path
         run: |
           set -euo pipefail
-          python3 scripts/rust_bench.py \
+          python3 -u scripts/rust_bench.py \
             --core "$PWD/target/release/skyward-core" \
+            --peer "$PWD/target/release/examples/benchmark_peer" \
             --mode proxy --size "$BENCH_SIZE" --runs "$BENCH_RUNS" \
-            --warmup "$BENCH_WARMUP" | tee "$RUNNER_TEMP/proxy.log"
+            --warmup "$BENCH_WARMUP" \
+            --output "$RUNNER_TEMP/rust-benchmark/proxy.json" \
+            2>&1 | tee "$RUNNER_TEMP/rust-benchmark/proxy.log"
 
       - name: Measure the tunnel path
         run: |
           set -euo pipefail
           # The TUN device and its route are the system's, so the core needs root.
-          sudo env PATH="$PATH" python3 scripts/rust_bench.py \
+          sudo env PATH="$PATH" python3 -u scripts/rust_bench.py \
             --core "$PWD/target/release/skyward-core" \
+            --peer "$PWD/target/release/examples/benchmark_peer" \
             --mode tun --size "$BENCH_SIZE" --runs "$BENCH_RUNS" \
-            --warmup "$BENCH_WARMUP" | tee "$RUNNER_TEMP/tun.log"
+            --warmup "$BENCH_WARMUP" \
+            --output "$RUNNER_TEMP/rust-benchmark/tun.json" \
+            2>&1 | tee "$RUNNER_TEMP/rust-benchmark/tun.log"
 
       - name: Summarize
         if: always()
         run: |
-          {
-            echo '## Rust core throughput'
-            echo
-            echo 'Same-machine loopback, median of nine transfers after one warm-up.'
-            echo 'This is the core capacity, not public internet speed.'
-            echo
-            echo '| path | median | Gbit/s | stable |'
-            echo '| --- | ---: | ---: | --- |'
-            for path in proxy tun; do
-              log="$RUNNER_TEMP/$path.log"
-              if [ ! -f "$log" ]; then continue; fi
-              median=$(grep '^median:' "$log" | tail -1 | awk '{print $2}') || true
-              gbit=$(grep '^gbit_s:' "$log" | tail -1 | awk '{print $2}') || true
-              stable=$(grep '^stable:' "$log" | tail -1 | awk '{print $2}') || true
-              echo "| $path | ${median:-n/a} MiB/s | ${gbit:-n/a} | ${stable:-n/a} |"
-            done
-          } >> "$GITHUB_STEP_SUMMARY"
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          directory = Path(os.environ['RUNNER_TEMP']) / 'rust-benchmark'
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
+              summary.write('## Rust core loopback throughput\n\n')
+              summary.write(f"Payload: {os.environ['BENCH_SIZE']} MiB; measured transfers: "
+                            f"{os.environ['BENCH_RUNS']}; discarded warm-up: {os.environ['BENCH_WARMUP']}.\n\n")
+              summary.write('Single connection, plaintext HTTP CONNECT; TUN MTU 1500. '
+                            'These are Linux CI results, not Android/Windows device results or encrypted-node speeds.\n\n')
+              summary.write('| path | median MiB/s | Gbit/s | CV | spread | stable |\n')
+              summary.write('| --- | ---: | ---: | ---: | ---: | --- |\n')
+              for mode in ('baseline', 'proxy', 'tun'):
+                  path = directory / f'{mode}.json'
+                  if not path.exists():
+                      summary.write(f'| {mode} | incomplete | | | | |\n')
+                      continue
+                  result = json.loads(path.read_text())
+                  stable = 'yes' if result['stable'] else 'no'
+                  summary.write(f"| {mode} | {result['median_mib_s']:.1f} | {result['gbit_s']:.3f} | "
+                                f"{result['cv_percent']:.1f}% | {result['spread_percent']:.1f}% | {stable} |\n")
+              summary.write('\nStable requires at least 3 samples, CV ≤ 5%, spread ≤ 10%. '
+                            'An unstable run cannot substantiate a performance claim. '
+                            'JSON, all samples, process logs, source SHA and CPU details are in the artifact.\n')
+          PY
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: rust-benchmark
-          path: |
-            ${{ runner.temp }}/proxy.log
-            ${{ runner.temp }}/tun.log
+          path: ${{ runner.temp }}/rust-benchmark/
           if-no-files-found: warn
           retention-days: 30
