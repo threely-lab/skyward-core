@@ -1755,8 +1755,17 @@ fn open_inbound_listeners() -> bool {
 }
 
 fn stop_listener_tasks() {
-    for task in LISTENER_TASKS.lock().unwrap().drain(..) {
+    let tasks: Vec<_> = LISTENER_TASKS.lock().unwrap().drain(..).collect();
+    for task in &tasks {
         task.abort();
+    }
+    #[cfg(windows)]
+    if let Some(rt) = crate::jni::tokio_runtime() {
+        rt.block_on(async move {
+            for task in tasks {
+                let _ = task.await;
+            }
+        });
     }
 }
 
