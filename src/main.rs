@@ -19,6 +19,8 @@ struct Args {
     config: Option<PathBuf>,
     home: Option<PathBuf>,
     overrides: Overrides,
+    #[cfg(unix)]
+    bench_tun_fd: Option<i32>,
 }
 
 fn parse_args() -> anyhow::Result<Args> {
@@ -38,6 +40,8 @@ fn parse_args() -> anyhow::Result<Args> {
             "--http-port" => args.overrides.http_port = Some(need(&arg)?.parse()?),
             "--mixed-port" => args.overrides.mixed_port = Some(need(&arg)?.parse()?),
             "--external-controller" => args.overrides.external_controller = Some(need(&arg)?),
+            #[cfg(unix)]
+            "--bench-tun-fd" => args.bench_tun_fd = Some(need(&arg)?.parse()?),
             other => bail!("unknown argument '{}' (try --help)", other),
         }
     }
@@ -57,6 +61,8 @@ fn print_help() {
     println!("      --http-port <PORT>         override port (HTTP proxy)");
     println!("      --mixed-port <PORT>        override mixed-port");
     println!("      --external-controller <A>  override external-controller");
+    #[cfg(unix)]
+    println!("      --bench-tun-fd <FD>      attach a TUN fd (benchmark only)");
     println!("\nENV:");
     println!("  RUST_LOG                       tracing filter (default: info)");
     println!("  SKYWARD_HOME                   default configuration directory");
@@ -123,6 +129,22 @@ async fn main() -> anyhow::Result<()> {
         state.engine.read().await.outbounds.outbounds.len());
 
     let _listener_handles = skyward_core::spawn_listeners(state.clone()).await;
+
+    #[cfg(unix)]
+    if let Some(fd) = args.bench_tun_fd {
+        let device = skyward_core::tun::device_from_fd(fd, 1500)
+            .context("failed to attach benchmark TUN fd")?;
+        let engine = state.engine.read().await.clone();
+        tokio::spawn(skyward_core::tun::runtime::run(
+            device,
+            skyward_core::tun::TunConfig::default(),
+            engine,
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            None,
+        ));
+        tracing::info!("benchmark TUN attached on fd {}", fd);
+    }
 
     #[cfg(unix)]
     let mut hup = signal(SignalKind::hangup())?;
