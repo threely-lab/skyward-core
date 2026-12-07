@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import socket
 import socketserver
+import ssl
 import struct
 import subprocess
 import sys
@@ -85,8 +86,8 @@ class Echo(socketserver.BaseRequestHandler):
         stream.sendto(payload, self.client_address)
 
 
-def tun_dns(ipv6=False):
-    name = b"\x07skyward\x04test\x00"
+def tun_dns(ipv6=False, hostname="skyward.test"):
+    name = b"".join(bytes([len(label)]) + label.encode() for label in hostname.split(".")) + b"\x00"
     query = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + name + b"\x00\x01\x00\x01"
     family = socket.AF_INET6 if ipv6 else socket.AF_INET
     server = "fdfe:dcba:9876::2" if ipv6 else "198.18.0.2"
@@ -123,6 +124,19 @@ def probe_tun(origin_port, echo_port):
         assert stream.recv(4096) == b"windows-wintun-udp-ok"
 
 
+def probe_tun_internet():
+    with socket.create_connection((tun_dns(hostname="example.com"), 443), timeout=20) as stream:
+        with ssl.create_default_context().wrap_socket(stream, server_hostname="example.com") as secure:
+            secure.sendall(b"GET / HTTP/1.0\r\nHost: example.com\r\n\r\n")
+            response = bytearray()
+            while True:
+                chunk = secure.recv(4096)
+                if not chunk:
+                    break
+                response.extend(chunk)
+            assert b"Example Domain" in response, response[:1024]
+
+
 def main():
     executable = str(Path(sys.argv[1]).resolve())
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -140,6 +154,10 @@ def main():
     for server in (dns, echo):
         threading.Thread(target=server.serve_forever, daemon=True).start()
     original_dns = network_state()
+    physical_dns = list(dict.fromkeys(server for adapter in json.loads(original_dns)
+                                     for server in adapter["ServerAddresses"]
+                                     if adapter["AddressFamily"] == 2 and not server.startswith("127.")))
+    assert physical_dns, "runner has no physical IPv4 DNS server"
     events = []
     with tempfile.TemporaryDirectory(prefix="skyward-windows-rust-") as directory:
         profile = Path(directory, "profile.yaml")
@@ -157,7 +175,7 @@ def main():
                 raise ctypes.WinError(ctypes.get_last_error())
             with open(Path(directory, f"core-{iteration}.log"), "wb") as log:
                 core = subprocess.Popen([executable, address], stdout=log, stderr=log)
-                watchdog = threading.Timer(240, core.kill)
+                watchdog = threading.Timer(360, core.kill)
                 watchdog.start()
                 try:
                     if not kernel.ConnectNamedPipe(handle, None) and ctypes.get_last_error() != 535:
@@ -238,6 +256,10 @@ def main():
                             raise AssertionError("listener stayed open after stop")
                         assert rpc("startListener") is True
                         probe_tun(origin.server_port, echo.server_address[1])
+                        assert rpc("updateConfig", {"ipv6": False,
+                                                   "tun": {"route-address": [], "route-exclude-address": []},
+                                                   "dns": {"enable": True, "nameserver": physical_dns}}) == ""
+                        probe_tun_internet()
                         if iteration == 0:
                             assert rpc("shutdown") is True
                             assert_tun_removed()
@@ -258,7 +280,7 @@ def main():
     origin.shutdown()
     dns.shutdown()
     echo.shutdown()
-    print("PASS: named-pipe PID, RPC, events, HTTP/SOCKS, real Wintun TCP/UDP, IPv4/IPv6 DNS, toggles, stop/restart, host disconnect and DNS preservation")
+    print("PASS: named-pipe PID, RPC, events, HTTP/SOCKS, real Wintun TCP/UDP, IPv4/IPv6 DNS, rule switches, full-route Internet TLS and protected DNS, toggles, stop/restart, host disconnect and DNS preservation")
 
 
 if __name__ == "__main__":
