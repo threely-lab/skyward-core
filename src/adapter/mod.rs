@@ -827,11 +827,11 @@ impl OutboundManager {
                     std::sync::atomic::AtomicUsize::new(0);
                 if RESOLVE_DIAG.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
                     crate::jni::emit_log_event(&format!(
-                        "[rust-core] resolve step {}: group {} kind={} members={:?} NO VALID CANDIDATES -> DIRECT",
+                        "[rust-core] resolve step {}: group {} kind={} members={:?} has no valid candidates",
                         step, current, group.kind, group.members
                     ));
                 }
-                return ("DIRECT".to_string(), Vec::new());
+                return (current, Vec::new());
             }
 
             // A live strategy runtime picks the member; a stale pick

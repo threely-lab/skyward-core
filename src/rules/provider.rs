@@ -8,7 +8,7 @@ use std::io;
 use std::net::IpAddr;
 use std::path::Path;
 use std::str::FromStr;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use ipnet::IpNet;
@@ -197,9 +197,22 @@ pub struct ProviderRegistry {
     /// Interior mutability lets the periodic refresh task swap entries while
     /// rule matching (sync, shared reference) keeps reading them.
     providers: RwLock<HashMap<String, RuleProvider>>,
+    refresh_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+impl Drop for ProviderRegistry {
+    fn drop(&mut self) {
+        self.stop_refresh();
+    }
 }
 
 impl ProviderRegistry {
+    pub fn stop_refresh(&self) {
+        for task in self.refresh_tasks.lock().unwrap().drain(..) {
+            task.abort();
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.providers.read().unwrap().len()
     }
@@ -251,21 +264,18 @@ impl ProviderRegistry {
         }
         let registry = Arc::new(registry);
         for (name, def) in refresh_defs {
-            let refresh_registry = registry.clone();
+            let refresh_registry = Arc::downgrade(&registry);
             let refresh_dir = data_dir.to_path_buf();
             let seconds = def.interval.unwrap_or(3600).max(1);
-            tokio::spawn(async move {
+            let task = tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(Duration::from_secs(seconds));
                 ticker.tick().await; // the first tick is immediate; skip it
                 loop {
                     ticker.tick().await;
                     match Self::build(&name, &def, &refresh_dir, true).await {
                         Ok(provider) => {
-                            refresh_registry
-                                .providers
-                                .write()
-                                .unwrap()
-                                .insert(name.clone(), provider);
+                            let Some(registry) = refresh_registry.upgrade() else { break };
+                            registry.providers.write().unwrap().insert(name.clone(), provider);
                             tracing::info!("rule provider {} refreshed", name);
                         }
                         Err(e) => tracing::warn!(
@@ -275,6 +285,7 @@ impl ProviderRegistry {
                     }
                 }
             });
+            registry.refresh_tasks.lock().unwrap().push(task);
         }
         registry
     }
@@ -429,6 +440,33 @@ fn parse_payload(raw: &[u8], format: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn refresh_tasks_do_not_keep_a_replaced_registry_alive() {
+        let dir = std::env::temp_dir().join(format!("skyward-provider-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("rules.txt"), "example.com\n").unwrap();
+        let config = Config::from_str("rule-providers:\n  test:\n    type: file\n    behavior: domain\n    format: text\n    path: rules.txt\n    interval: 1\n").unwrap();
+        let registry = ProviderRegistry::load(&config, &dir).await;
+        assert_eq!(registry.refresh_tasks.lock().unwrap().len(), 1);
+        let weak = Arc::downgrade(&registry);
+        drop(registry);
+        assert!(weak.upgrade().is_none());
+        tokio::task::yield_now().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stopping_refresh_cancels_tasks_while_rules_remain_available() {
+        let registry = Arc::new(ProviderRegistry::default());
+        let task = tokio::spawn(std::future::pending::<()>());
+        let abort = task.abort_handle();
+        registry.refresh_tasks.lock().unwrap().push(task);
+        registry.stop_refresh();
+        tokio::task::yield_now().await;
+        assert!(abort.is_finished());
+        assert!(registry.refresh_tasks.lock().unwrap().is_empty());
+    }
 
     #[test]
     fn parses_yaml_payload() {

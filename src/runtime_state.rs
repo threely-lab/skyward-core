@@ -36,7 +36,9 @@ pub async fn engine() -> Option<Arc<Engine>> {
 /// Build an engine from a config and install it as the active one.
 pub async fn apply_config(config: Config, config_path: PathBuf, data_dir: PathBuf) -> Arc<Engine> {
     let engine = Arc::new(Engine::new(config, traffic(), &data_dir).await);
-    *ENGINE.write().await = Some(engine.clone());
+    if let Some(previous) = ENGINE.write().await.replace(engine.clone()) {
+        previous.providers.stop_refresh();
+    }
     *CONFIG_PATH.write().await = Some(config_path);
     CORE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     engine
@@ -44,7 +46,9 @@ pub async fn apply_config(config: Config, config_path: PathBuf, data_dir: PathBu
 
 /// Install an already-built engine (used on first startup / fallback).
 pub async fn set_engine(engine: Arc<Engine>) {
-    *ENGINE.write().await = Some(engine);
+    if let Some(previous) = ENGINE.write().await.replace(engine) {
+        previous.providers.stop_refresh();
+    }
 }
 
 /// Load config from `path`, parse it, and apply. Returns an error string on

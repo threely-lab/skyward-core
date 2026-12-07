@@ -20,6 +20,11 @@ on:
     branches:
       - rust-core
   workflow_dispatch:
+    inputs:
+      refresh_lock:
+        description: 'Resolve the reviewed ruzstd security update and upload Cargo.lock'
+        type: boolean
+        default: false
 
 concurrency:
   group: rust-core-${{ github.ref }}
@@ -39,6 +44,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: windows-rust-x64
+      - name: Resolve reviewed dependency update
+        if: inputs.refresh_lock
+        run: cargo update -p ruzstd --precise 0.9.1
+      - name: Test proxy security boundaries
+        run: cargo test --locked --test security_boundaries
       - name: Test desktop framing and traffic history
         run: |
           cargo test --locked --lib desktop::
@@ -88,6 +98,17 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: . -> target
+
+      - name: Resolve reviewed dependency update
+        if: inputs.refresh_lock
+        run: cargo update -p ruzstd --precise 0.9.1
+
+      - name: Upload resolved lockfile
+        if: inputs.refresh_lock
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-cargo-lock
+          path: Cargo.lock
 
       - name: Verify dependency lockfile
         run: cargo metadata --locked --format-version 1 > /dev/null

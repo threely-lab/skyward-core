@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use hyper::service::{make_service_fn, service_fn};
 use hyper::{Body, Method, Request, Response, Server, StatusCode};
+use hyper::body::HttpBody;
 
 pub mod websocket;
 
@@ -71,8 +72,20 @@ async fn route(req: Request<Body>, state: Arc<AppState>) -> Response<Body> {
         return json(StatusCode::NOT_FOUND, serde_json::json!({ "error": "not found" }));
     }
 
-    let (_, body) = req.into_parts();
-    let body_bytes = hyper::body::to_bytes(body).await.unwrap_or_default();
+    const MAX_BODY: usize = 16 * 1024;
+    if req.body().size_hint().upper().map(|n| n > MAX_BODY as u64).unwrap_or(false) {
+        return json(StatusCode::PAYLOAD_TOO_LARGE, serde_json::json!({ "error": "request body too large" }));
+    }
+    let needs_body = method == Method::PUT && (path == "/mode" || path.starts_with("/proxies/"));
+    let body_bytes = if needs_body {
+        match tokio::time::timeout(std::time::Duration::from_secs(5), read_body(req.into_body(), MAX_BODY)).await {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(status)) => return json(status, serde_json::json!({ "error": "invalid request body" })),
+            Err(_) => return json(StatusCode::REQUEST_TIMEOUT, serde_json::json!({ "error": "request body timed out" })),
+        }
+    } else {
+        Vec::new()
+    };
 
     match (method, path.as_str()) {
         (Method::GET, "/") => Response::builder()
@@ -193,6 +206,36 @@ async fn route(req: Request<Body>, state: Arc<AppState>) -> Response<Body> {
         }
 
         _ => json(StatusCode::NOT_FOUND, serde_json::json!({ "error": "not found" })),
+    }
+}
+
+async fn read_body(mut body: Body, limit: usize) -> Result<Vec<u8>, StatusCode> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = body.data().await {
+        let chunk = chunk.map_err(|_| StatusCode::BAD_REQUEST)?;
+        if chunk.len() > limit.saturating_sub(bytes.len()) {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod body_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bounds_fixed_and_chunked_controller_bodies() {
+        assert_eq!(read_body(Body::from(vec![0; 17]), 16).await, Err(StatusCode::PAYLOAD_TOO_LARGE));
+        assert_eq!(read_body(Body::from("1234"), 4).await.unwrap(), b"1234");
+        let (mut sender, body) = Body::channel();
+        let task = tokio::spawn(async move {
+            sender.send_data(vec![0; 10].into()).await.unwrap();
+            let _ = sender.send_data(vec![0; 10].into()).await;
+        });
+        assert_eq!(read_body(body, 16).await, Err(StatusCode::PAYLOAD_TOO_LARGE));
+        task.await.unwrap();
     }
 }
 

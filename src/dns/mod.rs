@@ -1,6 +1,4 @@
-//! Minimal DNS layer. The Go kernel has a full fake-ip / DoH / DoT resolver;
-//! this slice provides a cached async forward resolver, which is enough for
-//! IP-CIDR rule matching and for establishing direct connections.
+//! Cached DNS resolution with explicit UDP/TCP and authenticated DoH/DoT upstreams.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -8,6 +6,8 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::config::DnsConfig;
+
+mod upstream;
 
 static SHARED: OnceLock<Resolver> = OnceLock::new();
 
@@ -26,16 +26,6 @@ pub fn set_shared_nameservers(servers: Vec<String>) {
 }
 
 /// Accept `host`, `host:port` or a bare IP; reject URLs and other schemes.
-fn parse_upstream(server: &str) -> Option<std::net::SocketAddr> {
-    if let Ok(addr) = server.parse::<std::net::SocketAddr>() {
-        return Some(addr);
-    }
-    if let Ok(ip) = server.parse::<IpAddr>() {
-        return Some(std::net::SocketAddr::new(ip, 53));
-    }
-    None
-}
-
 /// The `dns` event payload the App's DNS page decodes as `DnsQuery`.
 /// Kept pure so tests can check the shape without a JNI listener.
 #[allow(clippy::too_many_arguments)]
@@ -114,6 +104,7 @@ pub struct Resolver {
     // Behind a lock so updateDns can replace the nameservers on the live
     // engine's resolver (which is shared behind an Arc, no &mut available).
     config: Arc<RwLock<DnsConfig>>,
+    system_servers: Arc<RwLock<Vec<String>>>,
 }
 
 impl Resolver {
@@ -122,6 +113,9 @@ impl Resolver {
             cache: Arc::new(Mutex::new(HashMap::new())),
             ttl: Duration::from_secs(60),
             config: Arc::new(RwLock::new(config)),
+            system_servers: Arc::new(RwLock::new(SHARED.get()
+                .map(|resolver| resolver.system_servers.read().unwrap().clone())
+                .unwrap_or_default())),
         }
     }
 
@@ -130,12 +124,10 @@ impl Resolver {
         self.cache.lock().unwrap().clear();
     }
 
-    /// Replace the nameserver list and flush the cache (updateDns). An
-    /// empty list restores the defaults in `upstreams()`.
+    /// Update the device's `system` upstream without replacing profile DNS.
     pub fn set_nameservers(&self, servers: Vec<String>) {
         {
-            let mut config = self.config.write().unwrap();
-            config.nameserver = servers;
+            *self.system_servers.write().unwrap() = servers;
         }
         self.clear_cache();
     }
@@ -189,10 +181,7 @@ impl Resolver {
             let qname = if qtype == 1 { "A" } else { "AAAA" };
             let mut outcome: Option<(String, Vec<IpAddr>, String, String)> = None;
             for server in self.upstreams() {
-                let Some(addr) = parse_upstream(&server) else {
-                    continue;
-                };
-                match crate::net::dns_query(addr, host, qtype).await {
+                match upstream::query(&server, host, qtype).await {
                     Ok(answer) => {
                         outcome = Some((
                             server.clone(),
@@ -266,24 +255,18 @@ impl Resolver {
         crate::jni::emit_event_json(&event.to_string());
     }
 
-    /// DNS servers to query. Configured nameservers that are not plain
-    /// `host[:port]` (for example DoH URLs) are ignored, and if none remain we
-    /// fall back to public resolvers so a lookup can still succeed.
     fn upstreams(&self) -> Vec<String> {
-        let valid: Vec<String> = self
-            .config
-            .read()
-            .unwrap()
-            .nameserver
-            .iter()
-            .filter(|s| parse_upstream(s).is_some())
-            .cloned()
-            .collect();
-        if valid.is_empty() {
-            vec!["223.5.5.5".to_string(), "8.8.8.8".to_string()]
-        } else {
-            valid
+        let config = self.config.read().unwrap();
+        if config.nameserver.is_empty() && config.fallback.is_empty() {
+            return vec!["https://223.5.5.5/dns-query".into(), "https://1.1.1.1/dns-query".into()];
         }
+        config.nameserver.iter().chain(&config.fallback).flat_map(|server| {
+            if server == "system" {
+                self.system_servers.read().unwrap().clone()
+            } else {
+                vec![server.clone()]
+            }
+        }).collect()
     }
 
     fn cached(&self, host: &str) -> Option<Vec<IpAddr>> {
@@ -298,6 +281,38 @@ impl Resolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encrypted_nameservers_survive_network_changes() {
+        let mut config = DnsConfig::default();
+        config.nameserver = vec!["https://dns.example/dns-query".into(), "tls://dns.example".into()];
+        let expected = config.nameserver.clone();
+        let resolver = Resolver::new(config);
+        resolver.set_nameservers(vec!["192.0.2.1".into()]);
+        assert_eq!(resolver.upstreams(), expected);
+        resolver.set_nameservers(Vec::new());
+        assert_eq!(resolver.upstreams(), expected);
+    }
+
+    #[test]
+    fn unsupported_configuration_is_not_replaced_with_public_udp() {
+        let mut config = DnsConfig::default();
+        config.nameserver = vec!["quic://192.0.2.1".into()];
+        let resolver = Resolver::new(config);
+        assert_eq!(resolver.upstreams(), vec!["quic://192.0.2.1"]);
+        assert!(Resolver::new(DnsConfig::default()).upstreams().iter().all(|s| s.starts_with("https://")));
+    }
+
+    #[test]
+    fn system_dns_is_used_only_when_explicitly_requested() {
+        let mut config = DnsConfig::default();
+        config.nameserver = vec!["system".into()];
+        let resolver = Resolver::new(config);
+        resolver.set_nameservers(vec!["192.0.2.1".into()]);
+        assert_eq!(resolver.upstreams(), vec!["192.0.2.1"]);
+        resolver.set_nameservers(Vec::new());
+        assert!(resolver.upstreams().is_empty());
+    }
 
     #[test]
     fn dns_event_json_matches_the_app_model() {

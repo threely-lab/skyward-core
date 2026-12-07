@@ -155,7 +155,8 @@ impl GeoData {
         let mut data = Self::default();
         let read = |name: &str| -> Option<Vec<u8>> {
             for dir in dirs {
-                if let Ok(bytes) = fs::read(dir.join(name)) {
+                let legacy_name = format!("{}.dat", name.trim_end_matches(".dat").to_ascii_uppercase());
+                if let Ok(bytes) = fs::read(dir.join(name)).or_else(|_| fs::read(dir.join(legacy_name))) {
                     tracing::info!("loaded {} from {}", name, dir.display());
                     return Some(bytes);
                 }
@@ -371,6 +372,19 @@ fn parse_domain(data: &[u8]) -> Result<(DomainType, String), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loads_uppercase_app_assets_on_case_sensitive_filesystems() {
+        let dir = std::env::temp_dir().join(format!("skyward-geo-{}", rand::random::<u64>()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut domain = field_varint(1, 2);
+        domain.extend_from_slice(&field_bytes(2, b"example.com"));
+        let mut site = field_bytes(1, b"test");
+        site.extend_from_slice(&field_bytes(2, &domain));
+        fs::write(dir.join("GEOSITE.dat"), field_bytes(1, &site)).unwrap();
+        assert!(GeoData::load(&dir).geosite.matches("test", "www.example.com"));
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     fn varint(mut value: u64) -> Vec<u8> {
         let mut out = Vec::new();

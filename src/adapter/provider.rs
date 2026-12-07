@@ -61,16 +61,6 @@ impl ProxyProviderRegistry {
     pub async fn load(config: &Config, data_dir: &Path) -> Self {
         let mut registry = Self::default();
         for (name, def) in &config.proxy_providers {
-            // Skip http providers without a local cache so startup is instant.
-            if def.kind == "http" {
-                let cached = def.path.as_ref().map(|p| {
-                    if Path::new(p).is_absolute() { Path::new(p).to_path_buf() } else { data_dir.join(p) }
-                });
-                if !cached.map(|p| p.exists()).unwrap_or(false) {
-                    tracing::warn!("proxy provider {} skipped (no local cache, http)", name);
-                    continue;
-                }
-            }
             match Self::build(name, def, data_dir).await {
                 Ok(provider) => {
                     tracing::info!("proxy provider {} loaded ({} nodes)", name, provider.len());
@@ -109,6 +99,9 @@ impl ProxyProviderRegistry {
                         let url = def.url.as_ref()
                             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "http provider needs url"))?;
                         let bytes = fetch_url(url).await?;
+                        if let Some(parent) = cached.parent() {
+                            let _ = tokio::fs::create_dir_all(parent).await;
+                        }
                         let _ = tokio::fs::write(&cached, &bytes).await;
                         bytes
                     }

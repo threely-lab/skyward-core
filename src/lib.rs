@@ -58,7 +58,7 @@ impl AppState {
         let path = self.config_path.read().await.clone();
         let config = Config::load(&path)?;
         let data_dir = path.parent().unwrap_or_else(|| Path::new("."));
-        *self.engine.write().await = Arc::new(Engine::new(config, self.traffic.clone(), data_dir).await);
+        self.replace_engine(Engine::new(config, self.traffic.clone(), data_dir).await).await;
         tracing::info!("configuration reloaded from {}", path.display());
         Ok(())
     }
@@ -66,7 +66,9 @@ impl AppState {
     /// Swap in a freshly built engine (used by FFI `apply_config`, where the
     /// config comes from a byte buffer rather than a file path).
     pub async fn replace_engine(&self, engine: Engine) {
-        *self.engine.write().await = Arc::new(engine);
+        let mut active = self.engine.write().await;
+        active.providers.stop_refresh();
+        *active = Arc::new(engine);
     }
 }
 

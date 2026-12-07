@@ -129,12 +129,25 @@ pub async fn dns_query(server: SocketAddr, name: &str, qtype: u16) -> io::Result
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dns query timed out"))??;
     let packet = &buf[..n];
-    let rcode = response_rcode(packet);
-    let addrs = parse_response(packet).unwrap_or_default();
-    Ok(DnsAnswer { addrs, rcode })
+    decode_dns_answer(packet, &query)
 }
 
-fn build_query(name: &str, qtype: u16) -> Vec<u8> {
+pub(crate) fn decode_dns_answer(packet: &[u8], query: &[u8]) -> io::Result<DnsAnswer> {
+    if packet.len() < 12 || query.len() < 12 || packet[..2] != query[..2]
+        || packet[2] & 0xf8 != 0x80 || packet[2] & 0x02 != 0
+        || packet[4..6] != [0, 1] {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid DNS response"));
+    }
+    let end = skip_name(packet, 12).and_then(|pos| pos.checked_add(4))
+        .filter(|end| *end <= packet.len())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid DNS question"))?;
+    if packet[12..end] != query[12..] {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "DNS question mismatch"));
+    }
+    Ok(DnsAnswer { addrs: parse_response(packet).unwrap_or_default(), rcode: response_rcode(packet) })
+}
+
+pub(crate) fn build_query(name: &str, qtype: u16) -> Vec<u8> {
     let mut packet = Vec::new();
     let id: u16 = rand::random();
     packet.extend_from_slice(&id.to_be_bytes());

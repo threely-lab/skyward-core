@@ -16,7 +16,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use super::provider::{domain_entry, Behavior, Entry};
 
 pub fn parse_mrs(raw: &[u8], behavior: Behavior) -> io::Result<Vec<Entry>> {
-    let mut decoder = ruzstd::decoding::StreamingDecoder::new(std::io::Cursor::new(raw))
+    let mut decoder = ruzstd::decoding::StreamingDecoder::new_with_max_window_size(std::io::Cursor::new(raw), 64 * 1024 * 1024)
         .map_err(|e| invalid(format!("mrs zstd: {}", e)))?;
     // A few KB of compressed data can expand to GBs. Cap the read itself so a
     // malicious/corrupt provider cannot OOM before the size check runs.

@@ -532,7 +532,7 @@ fn cert_pubkey_and_signature(cert: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     None
 }
 
-fn verify_reality_proof(auth_key: &[u8], cert_msg_body: &[u8]) -> io::Result<()> {
+fn verify_reality_proof(auth_key: &[u8], cert_msg_body: &[u8]) -> io::Result<Vec<u8>> {
     // Certificate message: request context (1 len byte) + list (3-byte len)
     if cert_msg_body.len() < 4 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "tls13: short certificate message"));
@@ -565,14 +565,112 @@ fn verify_reality_proof(auth_key: &[u8], cert_msg_body: &[u8]) -> io::Result<()>
     }
     let mut mac = Hmac::<sha2::Sha512>::new_from_slice(auth_key).expect("hmac key");
     mac.update(&pubkey);
-    let expected = mac.finalize().into_bytes();
-    if expected.as_slice() != signature.as_slice() {
-        return Err(io::Error::new(
+    mac.verify_slice(&signature).map_err(|_| io::Error::new(
             io::ErrorKind::InvalidData,
             "tls13: REALITY certificate proof mismatch (not a REALITY server)",
-        ));
+        ))?;
+    Ok(pubkey)
+}
+
+fn verify_certificate_signature(key: &[u8], message: &[u8], transcript_hash: &[u8]) -> io::Result<()> {
+    if message.len() != 68 || message[..4] != [0x08, 0x07, 0, 64] {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "tls13: invalid Ed25519 CertificateVerify"));
     }
-    Ok(())
+    let mut signed = vec![0x20; 64];
+    signed.extend_from_slice(b"TLS 1.3, server CertificateVerify\0");
+    signed.extend_from_slice(transcript_hash);
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key)
+        .verify(&signed, &message[4..])
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "tls13: invalid CertificateVerify signature"))
+}
+
+#[derive(Default)]
+struct ServerFlight {
+    stage: usize,
+    reality_key: Option<Vec<u8>>,
+}
+
+impl ServerFlight {
+    fn accept(&mut self, message: &[u8], auth_key: Option<&[u8]>, hash: &[u8]) -> io::Result<()> {
+        if message.len() < 4 || message.first().copied() != [8, 11, 15, 20].get(self.stage).copied() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "tls13: unexpected server handshake message"));
+        }
+        match message[0] {
+            11 => if let Some(auth) = auth_key {
+                self.reality_key = Some(verify_reality_proof(auth, &message[4..])?);
+            },
+            15 => if let Some(key) = &self.reality_key {
+                verify_certificate_signature(key, &message[4..], hash)?;
+            },
+            _ => {}
+        }
+        self.stage += 1;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod authentication_tests {
+    use super::*;
+    use ring::signature::KeyPair;
+
+    fn der(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        if body.len() < 128 { out.push(body.len() as u8); }
+        else { out.extend_from_slice(&[0x82, (body.len() >> 8) as u8, body.len() as u8]); }
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn certificate(auth: &[u8], key: &[u8]) -> Vec<u8> {
+        let mut spki = der(0x30, &[]);
+        spki.extend(der(3, &[&[0][..], key].concat()));
+        let mut tbs = vec![0x30, 0].repeat(5);
+        tbs.extend(der(0x30, &spki));
+        let mut cert = der(0x30, &tbs);
+        cert.extend(der(0x30, &[]));
+        let mut mac = Hmac::<sha2::Sha512>::new_from_slice(auth).unwrap();
+        mac.update(key);
+        cert.extend(der(3, &[&[0][..], mac.finalize().into_bytes().as_slice()].concat()));
+        let cert = der(0x30, &cert);
+        let mut entry = vec![0, (cert.len() >> 8) as u8, cert.len() as u8];
+        entry.extend(cert);
+        entry.extend([0, 0]);
+        let mut body = vec![0, 0, (entry.len() >> 8) as u8, entry.len() as u8];
+        body.extend(entry);
+        body
+    }
+
+    fn message(kind: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![kind, (body.len() >> 16) as u8, (body.len() >> 8) as u8, body.len() as u8];
+        out.extend_from_slice(body);
+        out
+    }
+
+    #[test]
+    fn reality_requires_certificate_proof_and_certificate_verify_in_order() {
+        let auth = [7; 32];
+        let pair = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[9; 32]).unwrap();
+        let hash = [3; 32];
+        let mut flight = ServerFlight::default();
+        flight.accept(&message(8, &[]), Some(&auth), &hash).unwrap();
+        assert!(flight.accept(&message(20, &hash), Some(&auth), &hash).is_err());
+        let cert = certificate(&auth, pair.public_key().as_ref());
+        flight.accept(&message(11, &cert), Some(&auth), &hash).unwrap();
+        assert!(flight.accept(&message(20, &hash), Some(&auth), &hash).is_err());
+        let mut signed = vec![0x20; 64];
+        signed.extend_from_slice(b"TLS 1.3, server CertificateVerify\0");
+        signed.extend_from_slice(&hash);
+        let mut verify = vec![0x08, 0x07, 0, 64];
+        verify.extend_from_slice(pair.sign(&signed).as_ref());
+        let mut tampered = verify.clone();
+        tampered[4] ^= 1;
+        assert!(flight.accept(&message(15, &tampered), Some(&auth), &hash).is_err());
+        flight.accept(&message(15, &verify), Some(&auth), &hash).unwrap();
+        flight.accept(&message(20, &hash), Some(&auth), &hash).unwrap();
+        assert!(flight.accept(&[], Some(&auth), &hash).is_err());
+        assert!(verify_reality_proof(&[8; 32], &cert).is_err());
+    }
 }
 
 // ---------- handshake driver ----------
@@ -635,33 +733,30 @@ pub async fn connect_tls13(
 
     // Encrypted flight: read messages until Finished, verifying as we go.
     let mut cipher_buf: Vec<u8> = Vec::new();
+    let mut server_flight = ServerFlight::default();
     let mut server_finished_transcript: Option<Vec<u8>> = None;
     loop {
         if let Some(msg) = take_handshake_message(&mut cipher_buf) {
             if msg.is_empty() {
                 continue;
             }
+            server_flight.accept(&msg, auth_key.as_deref(), &schedule.hash(&transcript))?;
             match msg[0] {
                 8 => {
                     // EncryptedExtensions: nothing we must act on.
                     transcript.extend_from_slice(&msg);
                 }
                 11 => {
-                    if let Some(auth) = &auth_key {
-                        verify_reality_proof(auth, &msg[4..])?;
-                    }
                     transcript.extend_from_slice(&msg);
                 }
                 15 => {
-                    // CertificateVerify: in REALITY mode the HMAC proof
-                    // above replaces it; plain mode verifies Finished only.
                     transcript.extend_from_slice(&msg);
                 }
                 20 => {
                     let expected =
                         schedule.finished_verify(&s_hs, &schedule.hash(&transcript));
-                    if msg.len() < 4 + expected.len()
-                        || &msg[4..4 + expected.len()] != expected.as_slice()
+                    if msg.len() != 4 + expected.len()
+                        || &msg[4..] != expected.as_slice()
                     {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -702,6 +797,9 @@ pub async fn connect_tls13(
             ));
         }
         cipher_buf.extend_from_slice(&opened);
+        if cipher_buf.len() > 1024 * 1024 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "tls13: handshake too large"));
+        }
     }
     let finished_transcript = server_finished_transcript.unwrap();
 

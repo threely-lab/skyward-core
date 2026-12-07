@@ -21,6 +21,7 @@ pub struct Config {
     pub tproxy_port: Option<u16>,
     #[serde(rename = "allow-lan")]
     pub allow_lan: bool,
+    pub authentication: Vec<String>,
     pub mode: String,
     #[serde(rename = "log-level")]
     pub log_level: String,
@@ -84,6 +85,7 @@ impl Default for Config {
             redir_port: None,
             tproxy_port: None,
             allow_lan: false,
+            authentication: Vec::new(),
             mode: "rule".to_string(),
             log_level: "info".to_string(),
             external_controller: None,

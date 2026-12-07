@@ -43,7 +43,7 @@ bytes = "1"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 # Pure-Rust zstd decoder for MRS rule-set files (no C toolchain in the
 # Android cross build).
-ruzstd = "0.8"
+ruzstd = "0.9.1"
 # Pure-Rust age (X25519) decryption for decryptConfig; no C code.
 age = { version = "0.11", default-features = false, features = ["armor"] }
 ml-kem = "0.2"
@@ -52,3 +52,9 @@ argon2 = "0.5"
 chacha20 = "0.9"
 jni = "0.21"
 smoltcp = { version = "0.11", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp", "socket-udp", "socket-icmp"] }
+ring = "0.17"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"

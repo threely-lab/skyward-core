@@ -24,6 +24,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
+use base64::Engine as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -113,11 +114,32 @@ async fn handle_socks(mut stream: TcpStream, state: Arc<AppState>) -> io::Result
     }
     let mut methods = vec![0u8; head[1] as usize];
     stream.read_exact(&mut methods).await?;
-    if !methods.contains(&0) {
+    let engine = crate::live_engine(&state).await;
+    let credentials = &engine.config.authentication;
+    let method = if credentials.is_empty() { 0x00 } else { 0x02 };
+    if !methods.contains(&method) {
         stream.write_all(&[0x05, 0xff]).await?; // no acceptable method
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "no acceptable auth method"));
     }
-    stream.write_all(&[0x05, 0x00]).await?; // no authentication
+    stream.write_all(&[0x05, method]).await?;
+    if method == 0x02 {
+        let mut auth = [0u8; 2];
+        stream.read_exact(&mut auth).await?;
+        if auth[0] != 1 || auth[1] == 0 {
+            stream.write_all(&[1, 1]).await?;
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "invalid SOCKS authentication"));
+        }
+        let mut username = vec![0u8; auth[1] as usize];
+        stream.read_exact(&mut username).await?;
+        let length = stream.read_u8().await?;
+        let mut password = vec![0u8; length as usize];
+        stream.read_exact(&mut password).await?;
+        let allowed = length > 0 && credentials_match(credentials, &username, &password);
+        stream.write_all(&[1, if allowed { 0 } else { 1 }]).await?;
+        if !allowed {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "SOCKS authentication failed"));
+        }
+    }
 
     let mut req = [0u8; 4];
     stream.read_exact(&mut req).await?;
@@ -157,9 +179,6 @@ async fn handle_socks(mut stream: TcpStream, state: Arc<AppState>) -> io::Result
     // Success reply with an unspecified bound address (mihomo does the same).
     stream.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await?;
 
-    // The listener was opened with a one-shot AppState snapshot. Always serve
-    // with the live engine so a config switch updates the system proxy too.
-    let engine = crate::live_engine(&state).await;
     engine.handle(target, stream, &[]).await
 }
 
@@ -187,6 +206,11 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
     }
 
     let text = String::from_utf8_lossy(&head);
+    let engine = crate::live_engine(&state).await;
+    if !http_authorized(&text, &engine.config.authentication) {
+        stream.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"Skyward\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "HTTP proxy authentication failed"));
+    }
     let request_line = text.lines().next().unwrap_or("");
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
@@ -206,16 +230,70 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
         stream.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
     }
 
-    // Origin servers expect origin-form ("GET /path"), while a proxy receives
-    // absolute-form ("GET http://host/path"). Rewrite just the request line.
     let forward = if is_connect {
         Vec::new()
     } else {
         rewrite_request_line(&head, uri)
     };
 
-    let engine = crate::live_engine(&state).await;
     engine.handle(target, stream, &forward).await
+}
+
+fn credentials_match(credentials: &[String], username: &[u8], password: &[u8]) -> bool {
+    credentials.iter().any(|entry| {
+        entry.split_once(':').map(|(user, pass)| {
+            user.as_bytes() == username && pass.as_bytes() == password
+        }).unwrap_or(false)
+    })
+}
+
+#[cfg(test)]
+mod auth_tests {
+    use super::*;
+
+    #[test]
+    fn http_requires_one_valid_basic_credential() {
+        let credentials = vec!["user:pass:word".into()];
+        let basic = base64::engine::general_purpose::STANDARD.encode(b"user:pass:word");
+        let header = format!("GET http://example.com/ HTTP/1.1\r\nProxy-Authorization: Basic {basic}\r\n\r\n");
+        assert!(http_authorized(&header, &credentials));
+        assert!(!http_authorized("GET / HTTP/1.1\r\n\r\n", &credentials));
+        assert!(!http_authorized(&header.replace("Basic", "Bearer"), &credentials));
+        assert!(!http_authorized(&header.replace("\r\n\r\n", "\r\nProxy-Authorization: Basic eDp5\r\n\r\n"), &credentials));
+        assert!(!http_authorized(&header, &["other:password".into()]));
+    }
+
+    #[test]
+    fn origin_request_never_contains_proxy_credentials() {
+        let request = b"GET http://example.com/a HTTP/1.1\r\nHost: example.com\r\nProxy-Authorization: Basic dXNlcjpwYXNz\r\nProxy-Connection: keep-alive\r\nConnection: keep-alive\r\n\r\n";
+        let forwarded = String::from_utf8(rewrite_request_line(request, "http://example.com/a")).unwrap();
+        assert!(forwarded.starts_with("GET /a HTTP/1.1\r\n"));
+        assert!(!forwarded.to_ascii_lowercase().contains("proxy-"));
+        assert!(!forwarded.contains("dXNlcjpwYXNz"));
+        assert!(forwarded.ends_with("Connection: close\r\n\r\n"));
+    }
+}
+
+fn http_authorized(head: &str, credentials: &[String]) -> bool {
+    if credentials.is_empty() {
+        return true;
+    }
+    let mut authorization = None;
+    for line in head.lines().skip(1).filter(|line| !line.is_empty()) {
+        if line.starts_with([' ', '\t']) {
+            return false;
+        }
+        let Some((name, value)) = line.split_once(':') else { return false };
+        if name.eq_ignore_ascii_case("proxy-authorization") {
+            if authorization.is_some() { return false; }
+            authorization = Some(value.trim());
+        }
+    }
+    let Some((scheme, encoded)) = authorization.and_then(|v| v.split_once(' ')) else { return false };
+    if !scheme.eq_ignore_ascii_case("basic") { return false; }
+    let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(encoded.trim()) else { return false };
+    let Some(separator) = decoded.iter().position(|b| *b == b':') else { return false };
+    credentials_match(credentials, &decoded[..separator], &decoded[separator + 1..])
 }
 
 fn rewrite_request_line(head: &[u8], uri: &str) -> Vec<u8> {
@@ -230,9 +308,19 @@ fn rewrite_request_line(head: &[u8], uri: &str) -> Vec<u8> {
     let mut parts = line.splitn(3, ' ');
     let method = parts.next().unwrap_or("GET");
     let version = parts.nth(1).unwrap_or("HTTP/1.1");
-    let mut out = format!("{} {} {}", method, path, version).into_bytes();
-    out.extend_from_slice(&head[line_end..]);
-    out
+    let mut out = format!("{} {} {}\r\n", method, path, version);
+    for line in String::from_utf8_lossy(&head[line_end + 2..]).split("\r\n") {
+        if line.is_empty() { break; }
+        if line.starts_with([' ', '\t']) { continue; }
+        let name = line.split(':').next().unwrap_or("");
+        if ["proxy-authorization", "proxy-connection", "connection"].iter().any(|header| name.eq_ignore_ascii_case(header)) {
+            continue;
+        }
+        out.push_str(line);
+        out.push_str("\r\n");
+    }
+    out.push_str("Connection: close\r\n\r\n");
+    out.into_bytes()
 }
 
 fn parse_authority(uri: &str) -> io::Result<TargetAddr> {

@@ -1223,12 +1223,8 @@ fn handle_external_provider(call: &MethodCall) -> Vec<u8> {
 fn handle_update_dns(call: &MethodCall) -> Vec<u8> {
     // The App passes the device's current DNS servers as one
     // comma-separated string; empty means "system default". Go updates
-    // the system resolver and flushes its cache; here the live engine's
-    // resolver (and the pre-config fallback) get the same servers, and
-    // both caches are flushed so stale answers do not survive the
-    // network change. Only parseable host[:port]/IP entries take effect;
-    // the resolver's upstreams() already filters the rest, and an empty
-    // list falls back to the public resolvers.
+    // only the `system` upstream changes; explicit DoH/DoT settings survive
+    // Android network-change callbacks.
     let value = call.arguments.as_str().unwrap_or("");
     let servers: Vec<String> = value
         .split(',')
@@ -1815,6 +1811,7 @@ pub(crate) fn shutdown_runtime() {
     // engine's close signal.
     let future = async {
         if let Some(engine) = crate::runtime_state::engine().await {
+            engine.providers.stop_refresh();
             engine.close_connections().await;
         }
     };
@@ -1846,17 +1843,13 @@ where
 {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| e.to_string());
-        match rt {
-            Ok(rt) => {
+        match crate::jni::tokio_runtime() {
+            Some(rt) => {
                 let out = rt.block_on(future);
                 let _ = tx.send(Ok(out));
             }
-            Err(e) => {
-                let _ = tx.send(Err(e));
+            None => {
+                let _ = tx.send(Err("core runtime unavailable".to_string()));
             }
         }
     });
