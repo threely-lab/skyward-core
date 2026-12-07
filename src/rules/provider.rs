@@ -442,6 +442,34 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn periodic_refresh_runs_until_the_registry_is_stopped() {
+        let dir = std::env::temp_dir().join(format!("skyward-refresh-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rules.txt");
+        std::fs::write(&path, "before.example\n").unwrap();
+        let config = Config::from_str("rule-providers:\n  test:\n    type: file\n    behavior: domain\n    format: text\n    path: rules.txt\n    interval: 1\n").unwrap();
+        let registry = ProviderRegistry::load(&config, &dir).await;
+        let geo = GeoData::default();
+        let before = TargetAddr::Domain("before.example".into(), 443);
+        let after = TargetAddr::Domain("after.example".into(), 443);
+        assert!(registry.matches("test", &before, None, &geo));
+        std::fs::write(&path, "after.example\n").unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !registry.matches("test", &after, None, &geo) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        assert!(!registry.matches("test", &before, None, &geo));
+        registry.stop_refresh();
+        tokio::task::yield_now().await;
+        std::fs::write(&path, "before.example\n").unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+        assert!(registry.matches("test", &after, None, &geo));
+        assert!(!registry.matches("test", &before, None, &geo));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn refresh_tasks_do_not_keep_a_replaced_registry_alive() {
         let dir = std::env::temp_dir().join(format!("skyward-provider-{}", rand::random::<u64>()));
         std::fs::create_dir_all(&dir).unwrap();

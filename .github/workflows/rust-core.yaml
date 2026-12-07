@@ -49,13 +49,9 @@ jobs:
         run: cargo update -p ruzstd --precise 0.9.1
       - name: Test proxy security boundaries
         run: cargo test --locked --test security_boundaries
-      - name: Test desktop framing and traffic history
+      - name: Test core security and desktop regressions
         run: |
-          cargo test --locked --lib desktop::
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo test --locked --lib mobile::traffic_history::
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo test --locked --lib tun::windows_config::
+          cargo test --locked --lib
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Build Windows Rust core
         run: cargo build --locked --release --bin skyward-core

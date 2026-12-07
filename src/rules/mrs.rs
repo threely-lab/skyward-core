@@ -18,8 +18,7 @@ use super::provider::{domain_entry, Behavior, Entry};
 pub fn parse_mrs(raw: &[u8], behavior: Behavior) -> io::Result<Vec<Entry>> {
     let mut decoder = ruzstd::decoding::StreamingDecoder::new_with_max_window_size(std::io::Cursor::new(raw), 64 * 1024 * 1024)
         .map_err(|e| invalid(format!("mrs zstd: {}", e)))?;
-    // A few KB of compressed data can expand to GBs. Cap the read itself so a
-    // malicious/corrupt provider cannot OOM before the size check runs.
+    // The decoder window and collected output need independent bounds.
     const MAX_MRS: usize = 64 * 1024 * 1024;
     let mut plain = Vec::new();
     decoder.by_ref().take(MAX_MRS as u64 + 1).read_to_end(&mut plain)?;
@@ -281,6 +280,16 @@ fn get_bit(bitmap: &[u64], i: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mrs_rejects_an_oversized_zstd_window_before_decoding() {
+        let oversized = [0x28, 0xb5, 0x2f, 0xfd, 0, 0x88, 1, 0, 0];
+        let error = parse_mrs(&oversized, Behavior::Domain).err().unwrap();
+        assert!(error.to_string().starts_with("mrs zstd:"), "{error}");
+        let empty = [0x28, 0xb5, 0x2f, 0xfd, 0x20, 0, 1, 0, 0];
+        let error = parse_mrs(&empty, Behavior::Domain).err().unwrap();
+        assert_eq!(error.to_string(), "mrs truncated");
+    }
 
     #[test]
     fn read_words_rejects_a_count_larger_than_the_data() {

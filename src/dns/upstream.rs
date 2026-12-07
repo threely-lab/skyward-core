@@ -13,8 +13,15 @@ use crate::net::{build_query, decode_dns_answer, DnsAnswer};
 enum Upstream {
     Udp(SocketAddr),
     Tcp(SocketAddr),
-    Tls { host: String, port: u16 },
-    Https { host: String, port: u16, path: String },
+    Tls {
+        host: String,
+        port: u16,
+    },
+    Https {
+        host: String,
+        port: u16,
+        path: String,
+    },
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -23,8 +30,9 @@ fn invalid(message: impl Into<String>) -> io::Error {
 
 fn parse(server: &str) -> io::Result<Upstream> {
     let address = |value: &str, port: u16| {
-        value.parse::<SocketAddr>().or_else(|_| value.parse::<IpAddr>()
-            .map(|ip| SocketAddr::new(ip, port)))
+        value
+            .parse::<SocketAddr>()
+            .or_else(|_| value.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, port)))
             .map_err(|_| invalid("DNS UDP/TCP upstream must be an IP address"))
     };
     if let Some(value) = server.strip_prefix("udp://") {
@@ -36,24 +44,39 @@ fn parse(server: &str) -> io::Result<Upstream> {
     if !server.contains("://") {
         return address(server, 53).map(Upstream::Udp);
     }
-    let uri: Uri = server.parse().map_err(|_| invalid("invalid DNS upstream URL"))?;
-    let authority = uri.authority().ok_or_else(|| invalid("missing DNS upstream host"))?;
+    let uri: Uri = server
+        .parse()
+        .map_err(|_| invalid("invalid DNS upstream URL"))?;
+    let authority = uri
+        .authority()
+        .ok_or_else(|| invalid("missing DNS upstream host"))?;
     if authority.as_str().contains('@') || server.contains('#') {
         return Err(invalid("unsupported DNS upstream options"));
     }
-    let host = uri.host().ok_or_else(|| invalid("missing DNS upstream host"))?
-        .trim_start_matches('[').trim_end_matches(']').to_string();
+    let host = uri
+        .host()
+        .ok_or_else(|| invalid("missing DNS upstream host"))?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
     match uri.scheme_str() {
-        Some("tls") if uri.path().is_empty() || uri.path() == "/" => {
-            Ok(Upstream::Tls { host, port: uri.port_u16().unwrap_or(853) })
-        }
+        Some("tls") if uri.path().is_empty() || uri.path() == "/" => Ok(Upstream::Tls {
+            host,
+            port: uri.port_u16().unwrap_or(853),
+        }),
         Some("https") => Ok(Upstream::Https {
             host,
             port: uri.port_u16().unwrap_or(443),
-            path: uri.path_and_query().map(|path| path.as_str()).filter(|s| !s.is_empty() && *s != "/")
-                .unwrap_or("/dns-query").to_string(),
+            path: uri
+                .path_and_query()
+                .map(|path| path.as_str())
+                .filter(|s| !s.is_empty() && *s != "/")
+                .unwrap_or("/dns-query")
+                .to_string(),
         }),
-        _ => Err(invalid("unsupported DNS transport; refusing plaintext fallback")),
+        _ => Err(invalid(
+            "unsupported DNS transport; refusing plaintext fallback",
+        )),
     }
 }
 
@@ -80,20 +103,34 @@ pub(super) async fn query(server: &str, name: &str, qtype: u16) -> io::Result<Dn
                 Err(last)
             }
         }
-    }).await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS upstream timed out"))?
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS upstream timed out"))?
 }
 
 async fn bootstrap(host: &str) -> io::Result<Vec<IpAddr>> {
     let mut last = invalid("encrypted DNS bootstrap failed");
-    for (server, ip) in [("dns.alidns.com", "223.5.5.5"), ("cloudflare-dns.com", "1.1.1.1")] {
-        let upstream = Upstream::Https { host: server.into(), port: 443, path: "/dns-query".into() };
+    for (server, ip) in [
+        ("dns.alidns.com", "223.5.5.5"),
+        ("cloudflare-dns.com", "1.1.1.1"),
+    ] {
+        let upstream = Upstream::Https {
+            host: server.into(),
+            port: 443,
+            path: "/dns-query".into(),
+        };
         let address = SocketAddr::new(ip.parse().unwrap(), 443);
         for qtype in [1, 28] {
             let packet = build_query(host, qtype);
-            match tokio::time::timeout(Duration::from_secs(2), exchange(&upstream, address, &packet)).await {
+            match tokio::time::timeout(
+                Duration::from_secs(2),
+                exchange(&upstream, address, &packet),
+            )
+            .await
+            {
                 Ok(Ok(answer)) if !answer.addrs.is_empty() => return Ok(answer.addrs),
                 Ok(Err(error)) => last = error,
-                _ => {},
+                _ => {}
             }
         }
     }
@@ -109,21 +146,37 @@ async fn exchange(upstream: &Upstream, addr: SocketAddr, packet: &[u8]) -> io::R
         _ => stream,
     };
     let response = if let Upstream::Https { host, port, path } = upstream {
-        let authority = if host.contains(':') { format!("[{}]:{}", host, port) } else { format!("{}:{}", host, port) };
-        let (mut sender, connection) = hyper::client::conn::handshake(stream).await
+        let authority = if host.contains(':') {
+            format!("[{}]:{}", host, port)
+        } else {
+            format!("{}:{}", host, port)
+        };
+        let (mut sender, connection) = hyper::client::conn::handshake(stream)
+            .await
             .map_err(|error| io::Error::new(io::ErrorKind::Other, error))?;
-        let driver = ConnectionTask(tokio::spawn(async move { let _ = connection.await; }));
+        let driver = ConnectionTask(tokio::spawn(async move {
+            let _ = connection.await;
+        }));
         let result = async {
-            let request = Request::post(path).header("Host", authority)
+            let request = Request::post(path)
+                .header("Host", authority)
                 .header("Content-Type", "application/dns-message")
                 .header("Accept", "application/dns-message")
                 .header("Connection", "close")
-                .body(Body::from(packet.to_vec())).map_err(|error| invalid(error.to_string()))?;
-            let response = sender.send_request(request).await
+                .body(Body::from(packet.to_vec()))
+                .map_err(|error| invalid(error.to_string()))?;
+            let response = sender
+                .send_request(request)
+                .await
                 .map_err(|error| io::Error::new(io::ErrorKind::Other, error))?;
-            if response.status() != 200 || response.headers().get("content-type")
-                .and_then(|v| v.to_str().ok()).map(|v| v.split(';').next().unwrap_or("").trim())
-                != Some("application/dns-message") {
+            if response.status() != 200
+                || response
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|v| v.split(';').next().unwrap_or("").trim())
+                    != Some("application/dns-message")
+            {
                 return Err(invalid("invalid DoH response"));
             }
             let mut body = response.into_body();
@@ -136,7 +189,8 @@ async fn exchange(upstream: &Upstream, addr: SocketAddr, packet: &[u8]) -> io::R
                 bytes.extend_from_slice(&chunk);
             }
             Ok::<_, io::Error>(bytes)
-        }.await;
+        }
+        .await;
         drop(driver);
         result?
     } else {
@@ -161,20 +215,140 @@ impl Drop for ConnectionTask {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
+    use std::sync::Arc;
+    use tokio::net::{TcpListener, UdpSocket};
+
+    fn response(packet: &[u8]) -> Vec<u8> {
+        let mut answer = packet.to_vec();
+        answer[2..4].copy_from_slice(&[0x81, 0x80]);
+        answer[6..8].copy_from_slice(&[0, 1]);
+        answer.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1]);
+        answer
+    }
+
+    #[tokio::test]
+    async fn explicit_udp_and_tcp_upstreams_return_validated_answers() {
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = udp.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut buffer = [0; 512];
+            let (size, peer) = udp.recv_from(&mut buffer).await.unwrap();
+            udp.send_to(&response(&buffer[..size]), peer).await.unwrap();
+        });
+        let answer = query(&format!("udp://{addr}"), "example.com", 1)
+            .await
+            .unwrap();
+        assert_eq!(answer.addrs, vec!["192.0.2.1".parse::<IpAddr>().unwrap()]);
+        server.await.unwrap();
+
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = tcp.accept().await.unwrap();
+            let size = stream.read_u16().await.unwrap() as usize;
+            let mut packet = vec![0; size];
+            stream.read_exact(&mut packet).await.unwrap();
+            let answer = response(&packet);
+            stream.write_u16(answer.len() as u16).await.unwrap();
+            stream.write_all(&answer).await.unwrap();
+        });
+        let answer = query(&format!("tcp://{addr}"), "example.com", 1)
+            .await
+            .unwrap();
+        assert_eq!(answer.addrs, vec!["192.0.2.1".parse::<IpAddr>().unwrap()]);
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn rejects_mismatched_and_truncated_dns_packets() {
+        let packet = build_query("example.com", 1);
+        let answer = response(&packet);
+        assert!(decode_dns_answer(&answer, &packet).is_ok());
+        for (offset, value) in [(0, answer[0] ^ 1), (2, 0x01), (2, 0x83), (5, 2), (13, b'z')] {
+            let mut invalid = answer.clone();
+            invalid[offset] = value;
+            assert!(
+                decode_dns_answer(&invalid, &packet).is_err(),
+                "offset {offset}"
+            );
+        }
+        assert!(decode_dns_answer(&answer[..14], &packet).is_err());
+    }
+
+    #[tokio::test]
+    async fn doh_and_dot_reject_untrusted_certificates_without_plaintext_fallback() {
+        let cert = base64::engine::general_purpose::STANDARD.decode("MIIBWTCCAQugAwIBAgIUesYWyx4+i1F3m3tx3QspPCZ0LJkwBQYDK2VwMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDAeFw0yNjEyMDcxNTE4MzNaFw0zNjEyMDQxNTE4MzNaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDAqMAUGAytlcAMhAIw5mRp7ZthJwkiW3DIW6AkAAMMDYncf53WZfLp3Y9f6o28wbTAdBgNVHQ4EFgQU233CZXcfClGbP/v+DkA/duRhbQcwHwYDVR0jBBgwFoAU233CZXcfClGbP/v+DkA/duRhbQcwDwYDVR0TAQH/BAUwAwEB/zAaBgNVHREEEzARhwR/AAABgglsb2NhbGhvc3QwBQYDK2VwA0EAKPQZh3TjeGOU1YHU4mJugiAcSzxdVwPwz8AA6cMMGWeUMxgDv5B3w2r1h5Y+K5ozh4jn5UiMMrI737qYc74xAg==").unwrap();
+        // Self-signed localhost fixture; this private key is used only by the test server.
+        let key = base64::engine::general_purpose::STANDARD
+            .decode("MC4CAQAwBQYDK2VwBCIEILeBWUr5Nx8bTT8a2p/mOUBI/+PUeKLsUziEXo+b1XUP")
+            .unwrap();
+        let config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![rustls::pki_types::CertificateDer::from(cert)],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(key).into(),
+            )
+            .unwrap();
+        for scheme in ["tls", "https"] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config.clone()));
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                assert!(acceptor.accept(stream).await.is_err());
+            });
+            let error = query(&format!("{scheme}://{addr}/"), "example.com", 1)
+                .await
+                .err()
+                .unwrap();
+            assert!(
+                error.to_string().contains("certificate"),
+                "{scheme}: {error}"
+            );
+            tokio::time::timeout(Duration::from_secs(3), server)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
 
     #[test]
     fn parses_encrypted_transports_and_rejects_unsupported_urls() {
-        assert_eq!(parse("tls://dns.example:8853").unwrap(), Upstream::Tls { host: "dns.example".into(), port: 8853 });
-        assert_eq!(parse("https://dns.example/dns-query?x=1").unwrap(), Upstream::Https {
-            host: "dns.example".into(), port: 443, path: "/dns-query?x=1".into(),
-        });
-        for value in ["http://1.1.1.1/dns-query", "quic://1.1.1.1", "https://user@dns.example/path", "https://dns.example/#h3"] {
+        assert_eq!(
+            parse("tls://dns.example:8853").unwrap(),
+            Upstream::Tls {
+                host: "dns.example".into(),
+                port: 8853
+            }
+        );
+        assert_eq!(
+            parse("https://dns.example/dns-query?x=1").unwrap(),
+            Upstream::Https {
+                host: "dns.example".into(),
+                port: 443,
+                path: "/dns-query?x=1".into(),
+            }
+        );
+        for value in [
+            "http://1.1.1.1/dns-query",
+            "quic://1.1.1.1",
+            "https://user@dns.example/path",
+            "https://dns.example/#h3",
+        ] {
             assert!(parse(value).is_err(), "{value}");
         }
     }
 
     #[tokio::test]
     async fn unsupported_transport_fails_without_a_network_fallback() {
-        assert_eq!(query("quic://1.1.1.1", "example.com", 1).await.err().unwrap().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            query("quic://1.1.1.1", "example.com", 1)
+                .await
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
     }
 }
