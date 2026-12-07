@@ -191,6 +191,7 @@ static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 
 struct Session {
     settings: Settings,
+    engine: Arc<crate::tunnel::Engine>,
     cancel: Arc<Notify>,
     task: tokio::task::JoinHandle<()>,
     _adapter: Arc<Adapter>,
@@ -235,7 +236,7 @@ fn network_command(input: serde_json::Value) -> Result<String, String> {
 pub fn sync(engine: Arc<crate::tunnel::Engine>, config: &serde_json::Value) -> Result<(), String> {
     let settings = Settings::from_config(config)?;
     let mut session = SESSION.lock().unwrap();
-    if session.as_ref().is_some_and(|s| s.settings == settings && !s.task.is_finished()) { return Ok(()); }
+    if session.as_ref().is_some_and(|s| s.settings == settings && Arc::ptr_eq(&s.engine, &engine) && !s.task.is_finished()) { return Ok(()); }
     finish(session.take());
     if !settings.enable { return Ok(()); }
     let rt = crate::jni::tokio_runtime().ok_or("TUN runtime is unavailable")?;
@@ -251,10 +252,10 @@ pub fn sync(engine: Arc<crate::tunnel::Engine>, config: &serde_json::Value) -> R
     };
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let task = rt.spawn(super::runtime::run(
-        TunDevice::new(Device(adapter.clone()), settings.mtu), config, engine,
+        TunDevice::new(Device(adapter.clone()), settings.mtu), config, engine.clone(),
         Arc::new(Notify::new()), cancel.clone(), Some(ready_tx),
     ));
-    let next = Session { settings: settings.clone(), cancel, task, _adapter: adapter.clone() };
+    let next = Session { settings: settings.clone(), engine, cancel, task, _adapter: adapter.clone() };
     let ready = rt.block_on(async { tokio::time::timeout(Duration::from_secs(2), ready_rx).await });
     if !matches!(ready, Ok(Ok(()))) {
         finish(Some(next));

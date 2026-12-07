@@ -219,6 +219,15 @@ def main():
                         probe_tun(origin.server_port, echo.server_address[1])
                         assert rpc("updateConfig", {"mode": "rule"}) == ""
                         assert "SMOKE" in rpc("getProxies")["proxies"]
+                        assert rpc("changeProxy", {"group-name": "SMOKE", "proxy-name": "REJECT"})["message"] == ""
+                        try:
+                            probe(origin.server_port, origin.server_port, host=tun_dns(), direct=True)
+                        except (OSError, AssertionError):
+                            pass
+                        else:
+                            raise AssertionError("TUN kept the previous direct engine after switching to rule mode")
+                        assert rpc("changeProxy", {"group-name": "SMOKE", "proxy-name": "DIRECT"})["message"] == ""
+                        probe_tun(origin.server_port, echo.server_address[1])
                         assert rpc("stopListener") is True
                         assert_tun_removed()
                         try:
