@@ -308,6 +308,9 @@ pub extern "system" fn Java_com_follow_clash_core_mobile_Mobile_resetNetwork(
     _env: JNIEnv,
     _class: JObject,
 ) {
+    guarded(|| {
+        let _ = mobile::invoke(br#"{"method":"resetNetwork"}"#);
+    }, ());
 }
 
 #[no_mangle]

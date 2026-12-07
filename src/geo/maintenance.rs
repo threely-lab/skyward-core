@@ -223,7 +223,7 @@ pub(crate) fn install_current(
         return Err("Geo download URL changed; retry".into());
     }
     resource.install(home, bytes, &engine.geo)?;
-    crate::runtime_state::bump_geo_epoch();
+    crate::runtime_state::bump_core_epoch();
     Ok(())
 }
 

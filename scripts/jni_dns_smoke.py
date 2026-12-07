@@ -13,6 +13,8 @@ class Dns(socketserver.BaseRequestHandler):
     def handle(self):
         query, stream = self.request
         qtype = struct.unpack("!H", query[-4:-2])[0]
+        if self.server.silent or qtype == 28:
+            return
         answer = b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04" + self.server.ip
         response = query[:2] + b"\x81\x80\x00\x01" + struct.pack("!H", int(qtype == 1))
         response += b"\x00\x00\x00\x00" + query[12:]
@@ -48,9 +50,16 @@ def main():
             dns = socketserver.UDPServer(("127.0.0.1", 0), Dns)
             servers.append(dns)
             dns.ip = bytes(map(int, host.split(".")))
+            dns.silent = False
             resolvers.append(f"127.0.0.1:{dns.server_address[1]}")
             for server in [origin, dns]:
                 threading.Thread(target=server.serve_forever, daemon=True).start()
+
+        silent = socketserver.UDPServer(("127.0.0.1", 0), Dns)
+        silent.silent = True
+        servers.append(silent)
+        threading.Thread(target=silent.serve_forever, daemon=True).start()
+        blackhole = f"127.0.0.1:{silent.server_address[1]}"
 
         with tempfile.TemporaryDirectory(prefix="skyward-jni-dns-") as temporary:
             directory = Path(temporary)
@@ -97,6 +106,21 @@ def main():
             probe(origins[1])
             setup("reloaded-system.yaml", "system")
             probe(origins[1])
+            setup("silent-first.yaml", blackhole + ", " + resolvers[0])
+            probe(origins[0])
+            setup("late-system.yaml", "system")
+            commands.append("dns:")
+            probe(None)
+            invoke("watchRoute", True, "snapshot")
+            commands.append("dns:" + resolvers[0])
+            commands.append("route")
+            expected.append("routeChanged")
+            probe(origins[0])
+            commands.append("reset")
+            commands.append("route")
+            expected.append("routeChanged")
+            probe(origins[0])
+            invoke("watchRoute", False, "snapshot")
 
             result = subprocess.run([
                 "java", "-Xcheck:jni", f"-Djava.library.path={library.parent}",
@@ -105,16 +129,25 @@ def main():
             assert result.returncode == 0, result.stderr
             responses = [json.loads(line) for line in result.stdout.splitlines()]
             assert len(responses) == len(expected), result.stdout
+            epoch = 0
             for response, check in zip(responses, expected):
                 assert not response.get("error"), response
+                if check == "routeChanged":
+                    assert response.get("type") == check, response
+                    assert response["data"]["core-epoch"] > epoch, response
+                    epoch = response["data"]["core-epoch"]
+                    continue
                 actual = response["result"]
+                if check == "snapshot":
+                    epoch = actual["core-epoch"]
+                    continue
                 if check in origins:
                     assert actual.get("body") == f"ip={check}", response
                 elif check is None:
                     assert actual.get("error") == "probe failed", response
                 else:
                     assert actual == check, response
-            print("JNI system DNS: startup inheritance, live switch, cache invalidation, explicit DNS, empty list, recovery and reload passed")
+            print("JNI system DNS: VPN-off probes, startup inheritance, live switch, cache invalidation, explicit DNS, empty list, recovery, reload, silent upstream/AAAA and DNS/reset route notifications passed")
     finally:
         for server in servers:
             server.shutdown()

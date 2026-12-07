@@ -181,6 +181,11 @@ fn dispatch(data: &[u8]) -> Vec<u8> {
         "getExternalProviders" => handle_external_providers(&call),
         "getExternalProvider" => handle_external_provider(&call),
         "updateDns" => handle_update_dns(&call),
+        "resetNetwork" => {
+            let response = handle_clear_dns_cache(&call);
+            crate::runtime_state::bump_core_epoch();
+            response
+        }
         "updateGeoData" => handle_update_geo_data(&call),
         "getTrafficHistory" => {
             traffic_history::ensure_sampler();
@@ -547,12 +552,12 @@ fn handle_watch_route(call: &MethodCall) -> Vec<u8> {
     // re-reads the picks once a second; without the events the map only moves
     // when something else makes the App call watchRoute again.
     let watch = call.arguments.as_bool().unwrap_or(false);
+    let (picks, version) = block_on(route_snapshot()).unwrap_or_else(|_| (serde_json::Map::new(), 0));
     if watch {
-        start_route_watch();
+        start_route_watch(version, crate::runtime_state::core_epoch());
     } else {
         stop_route_watch();
     }
-    let (picks, version) = block_on(route_snapshot()).unwrap_or_else(|_| (serde_json::Map::new(), 0));
     ok(&call.id, route_json(&picks, version))
 }
 
@@ -623,7 +628,7 @@ fn reported_version(picks: &serde_json::Map<String, Value>) -> u64 {
     version
 }
 
-fn start_route_watch() {
+fn start_route_watch(mut last_version: u64, mut last_epoch: u64) {
     stop_route_watch();
     let cancel = Arc::new(tokio::sync::Notify::new());
     *ROUTE_WATCH_CANCEL.lock().unwrap() = Some(cancel.clone());
@@ -631,8 +636,6 @@ fn start_route_watch() {
     rt.spawn(async move {
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
         ticker.tick().await; // the first tick fires immediately
-        let (_, mut last_version) = route_snapshot().await;
-        let mut last_epoch = crate::runtime_state::core_epoch();
         loop {
             tokio::select! {
                 _ = ticker.tick() => {}
@@ -1230,10 +1233,6 @@ fn handle_external_provider(call: &MethodCall) -> Vec<u8> {
 }
 
 fn handle_update_dns(call: &MethodCall) -> Vec<u8> {
-    // The App passes the device's current DNS servers as one
-    // comma-separated string; empty means "system default". Go updates
-    // only the `system` upstream changes; explicit DoH/DoT settings survive
-    // Android network-change callbacks.
     let value = call.arguments.as_str().unwrap_or("");
     let servers: Vec<String> = value
         .split(',')
@@ -1241,16 +1240,18 @@ fn handle_update_dns(call: &MethodCall) -> Vec<u8> {
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect();
+    let count = servers.len();
+    let changed = crate::dns::set_shared_nameservers(servers.clone());
     let _ = block_on({
-        let servers = servers.clone();
         async move {
             if let Some(engine) = crate::runtime_state::engine().await {
                 engine.resolver.set_nameservers(servers);
             }
         }
     });
-    let count = servers.len();
-    crate::dns::set_shared_nameservers(servers);
+    if changed {
+        crate::runtime_state::bump_core_epoch();
+    }
     crate::jni::emit_log_event(&format!("[rust-core] updateDns: {} server(s)", count));
     ok(&call.id, Value::Bool(true))
 }

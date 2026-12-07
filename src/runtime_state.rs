@@ -21,15 +21,14 @@ pub(crate) fn traffic() -> Arc<TrafficStats> {
         .clone()
 }
 
-/// Bumped every time the engine is (re)installed. The App watches this to know
-/// the routing strategy changed and re-renders the route map.
+/// Invalidates App probes when the engine, Geo data, or host network changes.
 static CORE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub fn core_epoch() -> u64 {
     CORE_EPOCH.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-pub(crate) fn bump_geo_epoch() {
+pub(crate) fn bump_core_epoch() {
     CORE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 

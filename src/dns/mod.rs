@@ -2,8 +2,10 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
+use tokio::task::JoinSet;
 
 use crate::config::DnsConfig;
 
@@ -19,10 +21,10 @@ pub fn clear_shared_cache() {
 }
 
 /// Point the fallback resolver at these nameservers and flush its cache.
-pub fn set_shared_nameservers(servers: Vec<String>) {
+pub fn set_shared_nameservers(servers: Vec<String>) -> bool {
     SHARED
         .get_or_init(|| Resolver::new(DnsConfig::default()))
-        .set_nameservers(servers);
+        .set_nameservers(servers)
 }
 
 /// Accept `host`, `host:port` or a bare IP; reject URLs and other schemes.
@@ -100,6 +102,7 @@ struct Entry {
 #[derive(Debug, Clone)]
 pub struct Resolver {
     cache: Arc<Mutex<HashMap<String, Entry>>>,
+    generation: Arc<AtomicU64>,
     ttl: Duration,
     // Behind a lock so updateDns can replace the nameservers on the live
     // engine's resolver (which is shared behind an Arc, no &mut available).
@@ -111,6 +114,7 @@ impl Resolver {
     pub fn new(config: DnsConfig) -> Self {
         Self {
             cache: Arc::new(Mutex::new(HashMap::new())),
+            generation: Arc::new(AtomicU64::new(0)),
             ttl: Duration::from_secs(60),
             config: Arc::new(RwLock::new(config)),
             system_servers: Arc::new(RwLock::new(SHARED.get()
@@ -121,15 +125,18 @@ impl Resolver {
 
     /// Drop every cached answer (clearDnsCache). The next lookup re-queries.
     pub fn clear_cache(&self) {
-        self.cache.lock().unwrap().clear();
+        let mut cache = self.cache.lock().unwrap();
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        cache.clear();
     }
 
     /// Update the device's `system` upstream without replacing profile DNS.
-    pub fn set_nameservers(&self, servers: Vec<String>) {
-        {
-            *self.system_servers.write().unwrap() = servers;
-        }
+    pub fn set_nameservers(&self, servers: Vec<String>) -> bool {
+        let mut current = self.system_servers.write().unwrap();
+        let changed = *current != servers;
+        *current = servers;
         self.clear_cache();
+        changed
     }
 
     pub async fn resolve(&self, host: &str) -> std::io::Result<Vec<IpAddr>> {
@@ -176,39 +183,73 @@ impl Resolver {
             return Ok(addrs);
         }
 
+        let generation = self.generation.load(Ordering::Relaxed);
         let servers = self.upstreams();
         let mut failure = "no usable DNS upstreams (system DNS has not been supplied)".to_string();
         let mut addrs = Vec::new();
+        let mut pending = JoinSet::new();
         for qtype in [1u16, 28u16] {
-            let qname = if qtype == 1 { "A" } else { "AAAA" };
-            let mut outcome: Option<(String, Vec<IpAddr>, String, String)> = None;
             for server in &servers {
-                match upstream::query(server, host, qtype).await {
-                    Ok(answer) => {
-                        if answer.addrs.is_empty() {
-                            failure = format!("{} returned no {} records", answer.rcode, qname);
-                        }
-                        outcome = Some((
-                            server.clone(),
-                            answer.addrs,
-                            answer.rcode,
-                            String::new(),
-                        ));
-                        break;
+                let server = server.clone();
+                let host = host.to_string();
+                let chain = crate::net::DIAL_CHAIN.try_with(Clone::clone).ok();
+                pending.spawn(async move {
+                    let query = upstream::query(&server, &host, qtype);
+                    let answer = match chain {
+                        Some(chain) => crate::net::DIAL_CHAIN.scope(chain, query).await,
+                        None => query.await,
+                    };
+                    (qtype, server, answer)
+                });
+            }
+        }
+        let mut resolved = [false; 2];
+        let mut deadline = None;
+        loop {
+            let answer = if let Some(deadline) = deadline {
+                match tokio::time::timeout_at(deadline, pending.join_next()).await {
+                    Ok(answer) => answer,
+                    Err(_) => break,
+                }
+            } else {
+                pending.join_next().await
+            };
+            let Some(Ok((qtype, server, answer))) = answer else {
+                if pending.is_empty() {
+                    break;
+                }
+                continue;
+            };
+            let family = usize::from(qtype == 28);
+            if resolved[family] {
+                continue;
+            }
+            let qname = if qtype == 1 { "A" } else { "AAAA" };
+            let (found, rcode, error) = match answer {
+                Ok(answer) => {
+                    let found = if qtype == 1 { v4_only(&answer.addrs) } else { v6_only(&answer.addrs) };
+                    if found.is_empty() {
+                        failure = format!("{} returned no {} records", answer.rcode, qname);
                     }
-                    Err(e) => {
-                        failure = e.to_string();
-                        outcome = Some((server.clone(), Vec::new(), String::new(), failure.clone()));
-                    }
+                    (found, answer.rcode, String::new())
+                }
+                Err(error) => {
+                    failure = error.to_string();
+                    (Vec::new(), String::new(), failure.clone())
+                }
+            };
+            let delay = started.elapsed().as_millis() as i64;
+            self.emit(host, qname, initiator, &server, false, &found, &rcode, &error, delay);
+            if !found.is_empty() {
+                resolved[family] = true;
+                addrs.extend(found);
+                deadline.get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_millis(100));
+                if resolved.iter().all(|resolved| *resolved) {
+                    break;
                 }
             }
-            let (upstream, found, rcode, error) = outcome.unwrap_or_else(|| {
-                (String::new(), Vec::new(), String::new(), failure.clone())
-            });
-            let delay = started.elapsed().as_millis() as i64;
-            self.emit(host, qname, initiator, &upstream, false, &found, &rcode, &error, delay);
-            addrs.extend(found);
         }
+        drop(pending);
         if addrs.is_empty() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -216,14 +257,17 @@ impl Resolver {
             ));
         }
 
+        addrs.sort_by_key(IpAddr::is_ipv6);
         let mut cache = self.cache.lock().unwrap();
-        cache.insert(
-            host.to_string(),
-            Entry {
-                expires: Instant::now() + self.ttl,
-                addrs: addrs.clone(),
-            },
-        );
+        if generation == self.generation.load(Ordering::Relaxed) {
+            cache.insert(
+                host.to_string(),
+                Entry {
+                    expires: Instant::now() + self.ttl,
+                    addrs: addrs.clone(),
+                },
+            );
+        }
         Ok(addrs)
     }
 
@@ -288,6 +332,135 @@ impl Resolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::net::UdpSocket;
+
+    fn dns_response(query: &[u8], bytes: &[u8]) -> Vec<u8> {
+        let mut response = query.to_vec();
+        response[2..4].copy_from_slice(&[0x81, 0x80]);
+        if !bytes.is_empty() {
+            response[6..8].copy_from_slice(&[0, 1]);
+            response.extend_from_slice(&[0xc0, 0x0c]);
+            response.extend_from_slice(&query[query.len() - 4..query.len() - 2]);
+            response.extend_from_slice(&[0, 1, 0, 0, 0, 60]);
+            response.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+            response.extend_from_slice(bytes);
+        }
+        response
+    }
+
+    async fn dns_server(answers: &[(u16, &[u8])]) -> (String, tokio::task::JoinHandle<()>) {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = socket.local_addr().unwrap().to_string();
+        let answers: Vec<(u16, Vec<u8>)> = answers.iter().map(|(qtype, bytes)| (*qtype, bytes.to_vec())).collect();
+        let task = tokio::spawn(async move {
+            let mut buffer = [0; 512];
+            loop {
+                let (size, peer) = socket.recv_from(&mut buffer).await.unwrap();
+                let qtype = u16::from_be_bytes([buffer[size - 4], buffer[size - 3]]);
+                let Some((_, bytes)) = answers.iter().find(|(kind, _)| *kind == qtype) else { continue };
+                let response = dns_response(&buffer[..size], bytes);
+                socket.send_to(&response, peer).await.unwrap();
+            }
+        });
+        (address, task)
+    }
+
+    #[tokio::test]
+    async fn a_silent_upstream_or_address_family_does_not_block_a_usable_answer() {
+        for (qtype, bytes, expected) in [
+            (1, vec![192, 0, 2, 1], "192.0.2.1"),
+            (28, "2001:db8::1".parse::<std::net::Ipv6Addr>().unwrap().octets().to_vec(), "2001:db8::1"),
+        ] {
+            let (silent, silent_task) = dns_server(&[]).await;
+            let (live, live_task) = dns_server(&[(qtype, &bytes)]).await;
+            let mut config = DnsConfig::default();
+            config.nameserver = vec![silent, live];
+            let resolver = Resolver::new(config);
+            let result = tokio::time::timeout(Duration::from_secs(1), resolver.resolve("example.invalid")).await;
+            silent_task.abort();
+            live_task.abort();
+            assert_eq!(result.unwrap().unwrap(), vec![expected.parse::<IpAddr>().unwrap()]);
+        }
+    }
+
+    #[tokio::test]
+    async fn dual_stack_answers_keep_both_families_and_prefer_ipv4() {
+        let ipv6 = "2001:db8::1".parse::<std::net::Ipv6Addr>().unwrap().octets();
+        let (server, task) = dns_server(&[(1, &[192, 0, 2, 1]), (28, &ipv6)]).await;
+        let mut config = DnsConfig::default();
+        config.nameserver = vec![server];
+        let resolver = Resolver::new(config);
+        let result = resolver.resolve("example.invalid").await;
+        task.abort();
+        assert_eq!(result.unwrap(), vec!["192.0.2.1".parse::<IpAddr>().unwrap(), "2001:db8::1".parse().unwrap()]);
+    }
+
+    #[tokio::test]
+    async fn empty_records_from_one_upstream_do_not_hide_another_answer() {
+        let (empty, empty_task) = dns_server(&[(1, &[]), (28, &[])]).await;
+        let (live, live_task) = dns_server(&[(1, &[192, 0, 2, 1]), (28, &[])]).await;
+        let mut config = DnsConfig::default();
+        config.nameserver = vec![empty];
+        config.fallback = vec![live];
+        let resolver = Resolver::new(config);
+        let result = resolver.resolve("example.invalid").await;
+        empty_task.abort();
+        live_task.abort();
+        assert_eq!(result.unwrap(), vec!["192.0.2.1".parse::<IpAddr>().unwrap()]);
+    }
+
+    #[tokio::test]
+    async fn a_network_change_does_not_recache_an_old_lookup() {
+        let old = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = old.local_addr().unwrap().to_string();
+        let (received, query_received) = tokio::sync::oneshot::channel();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let old_task = tokio::spawn(async move {
+            let mut buffer = [0; 512];
+            loop {
+                let (size, peer) = old.recv_from(&mut buffer).await.unwrap();
+                if buffer[size - 4..size - 2] != [0, 1] {
+                    continue;
+                }
+                received.send(()).unwrap();
+                wait.await.unwrap();
+                old.send_to(&dns_response(&buffer[..size], &[192, 0, 2, 1]), peer).await.unwrap();
+                return;
+            }
+        });
+        let (new, new_task) = dns_server(&[(1, &[192, 0, 2, 2]), (28, &[])]).await;
+        let mut config = DnsConfig::default();
+        config.nameserver = vec!["system".into()];
+        let resolver = Resolver::new(config);
+        resolver.set_nameservers(vec![address]);
+        let lookup = {
+            let resolver = resolver.clone();
+            tokio::spawn(async move { resolver.resolve("example.invalid").await })
+        };
+        tokio::time::timeout(Duration::from_secs(1), query_received).await.unwrap().unwrap();
+        resolver.set_nameservers(vec![new]);
+        release.send(()).unwrap();
+        let old_result = tokio::time::timeout(Duration::from_secs(1), lookup).await.unwrap().unwrap().unwrap();
+        old_task.await.unwrap();
+        assert_eq!(old_result, vec!["192.0.2.1".parse::<IpAddr>().unwrap()]);
+        assert!(resolver.cached("example.invalid").is_none());
+        let result = resolver.resolve("example.invalid").await;
+        new_task.abort();
+        assert_eq!(result.unwrap(), vec!["192.0.2.2".parse::<IpAddr>().unwrap()]);
+    }
+
+    #[tokio::test]
+    async fn concurrent_dns_queries_keep_the_dial_chain() {
+        let mut config = DnsConfig::default();
+        config.nameserver = vec!["tcp://127.0.0.1:1".into()];
+        let resolver = Resolver::new(config);
+        let chain = crate::net::DialChain {
+            hops: vec![Arc::new(crate::adapter::RejectOutbound::new("blocked"))],
+            names: Arc::new(vec!["blocked".into()]),
+        };
+        let error = crate::net::DIAL_CHAIN.scope(chain, resolver.resolve("example.invalid")).await.unwrap_err();
+        assert!(error.to_string().contains("rejected by rule"), "{error}");
+    }
 
     #[test]
     fn encrypted_nameservers_survive_network_changes() {
