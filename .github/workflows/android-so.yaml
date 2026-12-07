@@ -6,6 +6,12 @@ name: android-so
 
 on:
   workflow_dispatch:
+    inputs:
+      publish_rolling:
+        description: 'Replace the rolling Android core release'
+        type: boolean
+        required: false
+        default: true
   push:
     branches: [ rust-core ]
     paths:
@@ -91,7 +97,7 @@ jobs:
           retention-days: 30
 
       - name: Publish .so to a GitHub Release (rolling tag)
-        if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/rust-core'
+        if: github.event_name == 'push' || inputs.publish_rolling
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
