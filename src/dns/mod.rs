@@ -176,13 +176,18 @@ impl Resolver {
             return Ok(addrs);
         }
 
+        let servers = self.upstreams();
+        let mut failure = "no usable DNS upstreams (system DNS has not been supplied)".to_string();
         let mut addrs = Vec::new();
         for qtype in [1u16, 28u16] {
             let qname = if qtype == 1 { "A" } else { "AAAA" };
             let mut outcome: Option<(String, Vec<IpAddr>, String, String)> = None;
-            for server in self.upstreams() {
-                match upstream::query(&server, host, qtype).await {
+            for server in &servers {
+                match upstream::query(server, host, qtype).await {
                     Ok(answer) => {
+                        if answer.addrs.is_empty() {
+                            failure = format!("{} returned no {} records", answer.rcode, qname);
+                        }
                         outcome = Some((
                             server.clone(),
                             answer.addrs,
@@ -192,12 +197,14 @@ impl Resolver {
                         break;
                     }
                     Err(e) => {
-                        outcome = Some((server.clone(), Vec::new(), String::new(), e.to_string()));
+                        failure = e.to_string();
+                        outcome = Some((server.clone(), Vec::new(), String::new(), failure.clone()));
                     }
                 }
             }
-            let (upstream, found, rcode, error) =
-                outcome.unwrap_or_default();
+            let (upstream, found, rcode, error) = outcome.unwrap_or_else(|| {
+                (String::new(), Vec::new(), String::new(), failure.clone())
+            });
             let delay = started.elapsed().as_millis() as i64;
             self.emit(host, qname, initiator, &upstream, false, &found, &rcode, &error, delay);
             addrs.extend(found);
@@ -205,7 +212,7 @@ impl Resolver {
         if addrs.is_empty() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
-                format!("no DNS answer for {}", host),
+                format!("no DNS answer for {}: {}", host, failure),
             ));
         }
 
@@ -312,6 +319,21 @@ mod tests {
         assert_eq!(resolver.upstreams(), vec!["192.0.2.1"]);
         resolver.set_nameservers(Vec::new());
         assert!(resolver.upstreams().is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_resolution_reports_the_upstream_cause() {
+        for (server, cause) in [
+            ("system", "system DNS has not been supplied"),
+            ("quic://192.0.2.1", "unsupported DNS transport"),
+        ] {
+            let mut config = DnsConfig::default();
+            config.nameserver = vec![server.into()];
+            let resolver = Resolver::new(config);
+            resolver.set_nameservers(Vec::new());
+            let error = resolver.resolve("example.invalid").await.unwrap_err();
+            assert!(error.to_string().contains(cause), "{error}");
+        }
     }
 
     #[test]

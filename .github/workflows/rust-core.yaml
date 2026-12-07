@@ -115,6 +115,9 @@ jobs:
       - name: Release build
         run: cargo build --locked --release
 
+      - name: Verify Android system DNS bridge through JNI
+        run: python scripts/jni_dns_smoke.py target/release/libskyward_core.so
+
       - name: Smoke test the binary
         run: |
           ./target/release/skyward-core --version

@@ -292,10 +292,15 @@ pub extern "system" fn Java_com_follow_clash_core_mobile_Mobile_forceGC(
 
 #[no_mangle]
 pub extern "system" fn Java_com_follow_clash_core_mobile_Mobile_updateDns(
-    _env: JNIEnv,
+    mut env: JNIEnv,
     _class: JObject,
-    _dns: JString,
+    dns: JString,
 ) {
+    guarded(move || {
+        let servers = java_string(&mut env, &dns);
+        let call = serde_json::json!({"method": "updateDns", "arguments": servers});
+        let _ = mobile::invoke(call.to_string().as_bytes());
+    }, ());
 }
 
 #[no_mangle]
