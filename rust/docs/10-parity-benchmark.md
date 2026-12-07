@@ -177,6 +177,10 @@ fn parse_profile_600_rules(c: &mut Criterion) {
 
 ### 6.2 吞吐（对应 `bench/tunnel_bench.sh`）
 
+实现状态：Rust 已增加独立的 `rust-benchmark` workflow，覆盖本机基线、代理和
+真实 TUN 路径。实际运行方法、测量边界和结果记录见 [benchmarks.md](benchmarks.md)。
+下文复用 Go 脚本和 smoltcp 的描述保留为原始计划；当前 TUN 使用自建 TCP 状态机。
+
 直接复用这个脚本，`--core` 指两个二进制：
 
 ```bash
