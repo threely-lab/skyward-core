@@ -129,12 +129,18 @@ def main():
                         assert "Rust" in rpc("coreVersion")
                         assert rpc("initClash", {"home-dir": directory}) is True
                         rpc("startLog")
-                        assert rpc("setupConfig", {"base": {"path": str(profile), "overlay": ""},
+                        overlay = json.dumps({"mixed-port": port, "mode": "rule",
+                                              "hosts": {"preserve.test": "127.0.0.1"},
+                                              "dns": {"enable": False}})
+                        assert rpc("setupConfig", {"base": {"path": str(profile), "overlay": overlay},
                                                    "selected-map": {"SMOKE": "DIRECT"}}) == ""
                         assert rpc("startListener") is True
                         probe(port, origin.server_port)
                         probe(port, origin.server_port, socks=True)
                         assert rpc("updateConfig", {"mode": "direct", "tun": {"enable": False}}) == ""
+                        updated = rpc("getConfig", str(Path(directory, "config.yaml")))
+                        assert updated["hosts"] == {"preserve.test": "127.0.0.1"}, updated
+                        assert updated["dns"] == {"enable": False}, updated
                         probe(port, origin.server_port)
                         assert "system proxy only" in rpc("updateConfig", {"tun": {"enable": True}})
                         assert rpc("updateConfig", {"mode": "rule"}) == ""

@@ -1340,9 +1340,19 @@ fn handle_desktop_update_config(call: &MethodCall) -> Vec<u8> {
         Ok(None) => return ok(&call.id, json!("")),
         Err(error) => return ok(&call.id, json!(error)),
     };
-    let overlay = match serde_yaml::to_string(&call.arguments) {
+    let overlay = (|| -> Result<String, String> {
+        let mut config = crate::runtime_state::raw_config_json_at(&path.to_string_lossy())?;
+        let config = config.as_object_mut().ok_or("running config must be an object")?;
+        for section in ["proxies", "proxy-groups", "sub-rules", "rules"] {
+            config.remove(section);
+        }
+        let patch = call.arguments.as_object().ok_or("updateConfig requires an object")?;
+        config.extend(patch.clone());
+        serde_yaml::to_string(config).map_err(|error| error.to_string())
+    })();
+    let overlay = match overlay {
         Ok(overlay) => overlay,
-        Err(error) => return ok(&call.id, json!(error.to_string())),
+        Err(error) => return ok(&call.id, json!(error)),
     };
     handle_setup_config(&MethodCall {
         id: call.id.clone(),
