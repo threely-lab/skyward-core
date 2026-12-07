@@ -1957,6 +1957,7 @@ mod tests {
         serde_json::from_slice(&data).unwrap()
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn memory_stats_reports_real_rss() {
         let _guard = crate::runtime_state::TEST_LOCK.lock().unwrap();
