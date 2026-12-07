@@ -133,9 +133,11 @@ def main():
             for response, check in zip(responses, expected):
                 assert not response.get("error"), response
                 if check == "routeChanged":
-                    assert response.get("type") == check, response
-                    assert response["data"]["core-epoch"] > epoch, response
-                    epoch = response["data"]["core-epoch"]
+                    assert response.get("method") == "message", response
+                    events = [event for event in response["arguments"] if event.get("type") == check]
+                    assert len(events) == 1, response
+                    assert events[0]["data"]["core-epoch"] > epoch, response
+                    epoch = events[0]["data"]["core-epoch"]
                     continue
                 actual = response["result"]
                 if check == "snapshot":
