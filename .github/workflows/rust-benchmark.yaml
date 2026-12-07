@@ -1,0 +1,111 @@
+name: rust-benchmark
+
+# What the Rust core costs, measured on one machine: the client, the core and
+# the target all live here, so the number is the core's own capacity and
+# nothing else. Same shape as the Go kernel's benchmark workflow, so the two
+# medians can be read side by side.
+#
+# Two paths, measured in the same run:
+#   proxy  straight into the mixed inbound, no tunnel device (relay path)
+#   tun    through a real TUN device and the core's own TCP stack
+#
+# The verdict is the median of nine measured transfers after one warm-up.
+# cv and spread are printed; an unstable run must be repeated, not quoted.
+
+on:
+  workflow_dispatch:
+    inputs:
+      size:
+        description: 'payload size in MiB (longer transfers shrink scheduler noise)'
+        required: false
+        default: '512'
+        type: string
+      runs:
+        description: 'measured transfers per path (warm-up excluded)'
+        required: false
+        default: '9'
+        type: string
+      warmup:
+        description: 'unmeasured transfers discarded before the first run'
+        required: false
+        default: '1'
+        type: string
+
+concurrency:
+  group: rust-benchmark-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  BENCH_SIZE: ${{ inputs.size || '512' }}
+  BENCH_RUNS: ${{ inputs.runs || '9' }}
+  BENCH_WARMUP: ${{ inputs.warmup || '1' }}
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+
+      - name: Build the Rust core
+        run: cargo build --locked --release --bin skyward-core
+
+      - name: Measure the relay path
+        run: |
+          set -euo pipefail
+          python3 scripts/rust_bench.py \
+            --core "$PWD/target/release/skyward-core" \
+            --mode proxy --size "$BENCH_SIZE" --runs "$BENCH_RUNS" \
+            --warmup "$BENCH_WARMUP" | tee "$RUNNER_TEMP/proxy.log"
+
+      - name: Measure the tunnel path
+        run: |
+          set -euo pipefail
+          # The TUN device and its route are the system's, so the core needs root.
+          sudo env PATH="$PATH" python3 scripts/rust_bench.py \
+            --core "$PWD/target/release/skyward-core" \
+            --mode tun --size "$BENCH_SIZE" --runs "$BENCH_RUNS" \
+            --warmup "$BENCH_WARMUP" | tee "$RUNNER_TEMP/tun.log"
+
+      - name: Summarize
+        if: always()
+        run: |
+          {
+            echo '## Rust core throughput'
+            echo
+            echo 'Same-machine loopback, median of nine transfers after one warm-up.'
+            echo 'This is the core capacity, not public internet speed.'
+            echo
+            echo '| path | median | Gbit/s | stable |'
+            echo '| --- | ---: | ---: | --- |'
+            for path in proxy tun; do
+              log="$RUNNER_TEMP/$path.log"
+              if [ ! -f "$log" ]; then continue; fi
+              median=$(grep '^median:' "$log" | tail -1 | awk '{print $2}') || true
+              gbit=$(grep '^gbit_s:' "$log" | tail -1 | awk '{print $2}') || true
+              stable=$(grep '^stable:' "$log" | tail -1 | awk '{print $2}') || true
+              echo "| $path | ${median:-n/a} MiB/s | ${gbit:-n/a} | ${stable:-n/a} |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rust-benchmark
+          path: |
+            ${{ runner.temp }}/proxy.log
+            ${{ runner.temp }}/tun.log
+          if-no-files-found: warn
+          retention-days: 30
