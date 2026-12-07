@@ -1356,6 +1356,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn slow_tun_receiver_keeps_download_beyond_queue_capacity() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let expected: Vec<u8> = (0..1024 * 1024 + 123).map(|i| (i % 251) as u8).collect();
+        let body = expected.clone();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.write_all(&body).await.unwrap();
+            // Keep the connection alive, just like an HTTP origin. Missing
+            // bytes must not be mistaken for a successful short download.
+            std::future::pending::<()>().await;
+        });
+        let (mut tcp, io) = manager().await;
+        let client = v4(198, 18, 0, 1);
+        let target = v4(127, 0, 0, 1);
+        tcp.handle_packet(&client_packet(client, target, 40000, port, 1000, 0, SYN, &[]));
+        let synack = parse_tcp(&io.lock().unwrap().out, 20).unwrap();
+        let mut next = synack.seq.wrapping_add(1);
+        tcp.handle_packet(&client_packet(client, target, 40000, port, 1001, next, ACK, &[]));
+        io.lock().unwrap().out.clear();
+        let key = *tcp.flows.keys().next().unwrap();
+
+        // Pause the receiver until a fast sender fills the 256 KiB bridge.
+        // The old relay kept reading and silently dropped the rest of the body.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while tcp.flows[&key].from_net.len() < 256 * 1024 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }).await.expect("the sender should fill the bridge before the receiver resumes");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let mut received = Vec::new();
+        let completed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while received.len() < expected.len() {
+                tcp.pump();
+                let packets = std::mem::take(&mut io.lock().unwrap().out);
+                let mut rest = packets.as_slice();
+                while !rest.is_empty() {
+                    let length = u16::from_be_bytes([rest[2], rest[3]]) as usize;
+                    let packet = &rest[..length];
+                    let header = parse_tcp(packet, 20).unwrap();
+                    let payload = header.payload(packet, 20);
+                    if !payload.is_empty() && header.seq == next {
+                        received.extend_from_slice(payload);
+                        next = next.wrapping_add(payload.len() as u32);
+                    }
+                    rest = &rest[length..];
+                }
+                tcp.handle_packet(&client_packet(
+                    client, target, 40000, port, 1001, next, ACK, &[],
+                ));
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        }).await;
+        tcp.shutdown().await;
+        server.abort();
+        assert!(completed.is_ok(), "download stalled after {} of {} bytes", received.len(), expected.len());
+        assert!(received == expected, "download was truncated or corrupted after bridge backpressure");
+    }
+
+    #[tokio::test]
     async fn fin_half_closes_and_remote_eof_finishes() {
         let (mut tcp, io) = manager().await;
         let client = v4(198, 18, 0, 1);
