@@ -45,14 +45,32 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --locked --lib mobile::traffic_history::
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked --lib tun::windows_config::
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Build Windows Rust core
         run: cargo build --locked --release --bin skyward-core
+      - name: Bundle the signed Wintun driver
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = Join-Path $env:RUNNER_TEMP 'wintun-0.14.1.zip'
+          Invoke-WebRequest 'https://www.wintun.net/builds/wintun-0.14.1.zip' -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLower() -ne '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51') {
+            throw 'Wintun distribution SHA256 mismatch'
+          }
+          $directory = Join-Path $env:RUNNER_TEMP 'wintun-input'
+          Expand-Archive -LiteralPath $archive -DestinationPath $directory
+          Copy-Item "$directory/wintun/bin/amd64/wintun.dll" target/release/
+          Copy-Item "$directory/wintun/LICENSE.txt" target/release/WINTUN-LICENSE.txt
       - name: Verify named pipe, lifecycle and HTTP/SOCKS proxy
         run: python scripts/windows_smoke.py target/release/skyward-core.exe
       - uses: actions/upload-artifact@v4
         with:
           name: skyward-core-rust-windows-x64
-          path: target/release/skyward-core.exe
+          path: |
+            target/release/skyward-core.exe
+            target/release/wintun.dll
+            target/release/WINTUN-LICENSE.txt
           if-no-files-found: error
           retention-days: 30
 

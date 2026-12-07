@@ -1324,9 +1324,6 @@ fn merge_base_to_running_config(profile_path: &str, overlay: &str) -> Result<Str
 
 #[cfg(windows)]
 fn handle_desktop_update_config(call: &MethodCall) -> Vec<u8> {
-    if call.arguments.get("tun").and_then(|tun| tun.get("enable")).and_then(Value::as_bool) == Some(true) {
-        return ok(&call.id, json!("Windows Rust core supports system proxy only; disable TUN in network settings"));
-    }
     let current = block_on(async {
         let path = crate::runtime_state::config_path().await?;
         let engine = crate::runtime_state::engine().await?;
@@ -1347,7 +1344,15 @@ fn handle_desktop_update_config(call: &MethodCall) -> Vec<u8> {
             config.remove(section);
         }
         let patch = call.arguments.as_object().ok_or("updateConfig requires an object")?;
-        config.extend(patch.clone());
+        for (key, value) in patch {
+            if key == "tun" {
+                if let (Some(existing), Some(update)) = (config.get_mut(key).and_then(Value::as_object_mut), value.as_object()) {
+                    existing.extend(update.clone());
+                    continue;
+                }
+            }
+            config.insert(key.clone(), value.clone());
+        }
         serde_yaml::to_string(config).map_err(|error| error.to_string())
     })();
     let overlay = match overlay {
@@ -1468,7 +1473,9 @@ fn handle_setup_config(call: &MethodCall) -> Vec<u8> {
         };
         // startListener may have been preloaded before the config existed;
         // open the ports now that a config has been applied.
-        maybe_open_deferred_listeners();
+        if let Err(error) = maybe_open_deferred_listeners() {
+            return ok(&call.id, json!(error));
+        }
         start_rcx_watch();
         return outcome;
     };
@@ -1558,7 +1565,9 @@ fn handle_setup_config(call: &MethodCall) -> Vec<u8> {
     // The App preloads startListener before the config exists. Now that a
     // config is loaded, open the local proxy ports it asked for so system-
     // proxy traffic (browser / Google apps) is not sent to a dead port.
-    maybe_open_deferred_listeners();
+    if let Err(error) = maybe_open_deferred_listeners() {
+        return ok(&call.id, json!(error));
+    }
     start_rcx_watch();
     outcome
 }
@@ -1607,7 +1616,9 @@ fn handle_update_geo_data(call: &MethodCall) -> Vec<u8> {
     match block_on(future) {
         Ok((message, reloaded)) => {
             if reloaded {
-                maybe_open_deferred_listeners();
+                if let Err(error) = maybe_open_deferred_listeners() {
+                    return ok(&call.id, json!(error));
+                }
                 start_rcx_watch();
             }
             ok(&call.id, Value::String(message))
@@ -1665,7 +1676,9 @@ fn handle_quick_setup(call: &MethodCall) -> Vec<u8> {
     match block_on(future) {
         Ok(Ok(installed)) => {
             if installed {
-                maybe_open_deferred_listeners();
+                if let Err(error) = maybe_open_deferred_listeners() {
+                    return ok(&call.id, json!(error));
+                }
                 start_rcx_watch();
             }
             ok(&call.id, Value::String(String::new()))
@@ -1683,7 +1696,10 @@ fn handle_quick_setup(call: &MethodCall) -> Vec<u8> {
 /// proxied app fails, while the core's own dial_named probes still work.
 fn handle_start_listener(call: &MethodCall) -> Vec<u8> {
     LISTENER_WANTED.store(true, Ordering::Relaxed);
-    let opened = open_inbound_listeners();
+    let opened = open_inbound_listeners().unwrap_or_else(|error| {
+        crate::jni::emit_log_event(&format!("[rust-core] startListener failed: {error}"));
+        false
+    });
     ok(&call.id, Value::Bool(opened))
 }
 
@@ -1693,16 +1709,17 @@ fn handle_start_listener(call: &MethodCall) -> Vec<u8> {
 /// quickSetup's fallback engine) calls it instead of duplicating the check,
 /// so a config switch can neither leave the system proxy pointed at a dead
 /// port nor leave stale listeners bound after the ports changed.
-pub(crate) fn maybe_open_deferred_listeners() {
+pub(crate) fn maybe_open_deferred_listeners() -> Result<(), String> {
     if LISTENER_WANTED.load(Ordering::Relaxed) {
-        open_inbound_listeners();
+        open_inbound_listeners()?;
     }
+    Ok(())
 }
 
 /// Bind the configured inbound ports using the currently loaded engine.
 /// Returns true when at least one listener was opened, false when no config
 /// is loaded yet (the deferred call after setupConfig will retry).
-fn open_inbound_listeners() -> bool {
+fn open_inbound_listeners() -> Result<bool, String> {
     let _guard = LISTENER_LOCK.lock().unwrap();
     stop_listener_tasks();
     // The listener tasks are spawned with tokio::spawn inside spawn_listeners,
@@ -1711,7 +1728,7 @@ fn open_inbound_listeners() -> bool {
     // use the App's persistent runtime so the proxy port stays open.
     let Some(rt) = crate::jni::tokio_runtime() else {
         crate::jni::emit_log_event("[rust-core] startListener failed: no runtime");
-        return false;
+        return Err("startListener failed: no runtime".into());
     };
     let result: Result<Vec<tokio::task::JoinHandle<()>>, String> = rt.block_on(async {
         let engine = match crate::runtime_state::engine().await {
@@ -1731,6 +1748,16 @@ fn open_inbound_listeners() -> bool {
     match result {
         Ok(handles) => {
             let count = handles.len();
+            #[cfg(windows)]
+            {
+                let engine = rt.block_on(crate::runtime_state::engine()).ok_or("No engine loaded")?;
+                let config = rt.block_on(crate::runtime_state::raw_config_json())?;
+                if let Err(error) = crate::tun::windows::sync(engine, &config) {
+                    *LISTENER_TASKS.lock().unwrap() = handles;
+                    stop_listener_tasks();
+                    return Err(error);
+                }
+            }
             if count == 0 {
                 // A config that asks for ports but bound none leaves the
                 // system proxy pointing at a dead port. Report failure so the
@@ -1738,18 +1765,20 @@ fn open_inbound_listeners() -> bool {
                 crate::jni::emit_log_event(
                     "[rust-core] startListener: no inbound port could be bound",
                 );
-                return false;
+                #[cfg(windows)]
+                if crate::tun::windows::active() { return Ok(true); }
+                return Ok(false);
             }
             *LISTENER_TASKS.lock().unwrap() = handles;
             crate::jni::emit_log_event(&format!(
                 "[rust-core] startListener: {} inbound(s) opened",
                 count
             ));
-            true
+            Ok(true)
         }
         Err(e) => {
             crate::jni::emit_log_event(&format!("[rust-core] startListener deferred: {}", e));
-            false
+            Ok(false)
         }
     }
 }
@@ -1772,10 +1801,12 @@ fn stop_listener_tasks() {
 /// Tear down every background worker on shutdown / VPN stop. Previously
 /// `shutdown` only flipped a flag, so long-lived connections kept flowing
 /// through the old engine and the route watch kept emitting events.
-fn shutdown_runtime() {
+pub(crate) fn shutdown_runtime() {
     {
         let _guard = LISTENER_LOCK.lock().unwrap();
         stop_listener_tasks();
+        #[cfg(windows)]
+        crate::tun::windows::stop();
     }
     stop_route_watch();
     stop_rcx_watch();
@@ -1795,6 +1826,8 @@ fn handle_stop_listener(call: &MethodCall) -> Vec<u8> {
     {
         let _guard = LISTENER_LOCK.lock().unwrap();
         stop_listener_tasks();
+        #[cfg(windows)]
+        crate::tun::windows::stop();
     }
     // Accept loops are aborted above, but established per-connection tasks
     // are detached; close them explicitly so they stop using the old engine.

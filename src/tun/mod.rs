@@ -20,6 +20,10 @@ pub mod sniff;
 pub mod stack;
 pub mod tcp;
 pub mod udp;
+#[cfg(any(windows, test))]
+mod windows_config;
+#[cfg(windows)]
+pub mod windows;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct TunOptions {

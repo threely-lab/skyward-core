@@ -156,6 +156,7 @@ pub async fn run(address: &str) -> anyhow::Result<()> {
         result = tokio::signal::ctrl_c() => result.map_err(Into::into),
     };
     *EVENTS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    tokio::task::spawn_blocking(crate::mobile::shutdown_runtime).await?;
     result
 }
 

@@ -172,10 +172,10 @@ impl Outbound for Socks5Outbound {
                 std::net::SocketAddr::new(ip, port)
             }
             TargetAddr::Domain(host, port) => {
-                let mut addrs = tokio::net::lookup_host((host.as_str(), port))
+                let addrs = crate::net::resolve_socket_addrs(&host, port)
                     .await
                     .map_err(|e| io::Error::new(e.kind(), format!("socks5 relay resolve: {}", e)))?;
-                addrs.next().ok_or_else(|| {
+                addrs.into_iter().next().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::NotFound, "socks5 relay address unresolvable")
                 })?
             }
@@ -187,6 +187,8 @@ impl Outbound for Socks5Outbound {
         };
         #[cfg(target_os = "android")]
         crate::jni::protect_fd(std::os::fd::AsRawFd::as_raw_fd(&socket));
+        #[cfg(windows)]
+        crate::tun::windows::protect_socket(std::os::windows::io::AsRawSocket::as_raw_socket(&socket), relay.ip())?;
         socket.connect(relay).await?;
         Ok(Box::new(SocksPacketConn {
             _control: tokio::sync::Mutex::new(stream),

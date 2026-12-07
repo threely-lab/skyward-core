@@ -58,6 +58,8 @@ pub async fn connect_tcp(addr: SocketAddr) -> io::Result<BoxedStream> {
     };
     #[cfg(target_os = "android")]
     crate::jni::protect_fd(socket.as_raw_fd());
+    #[cfg(windows)]
+    crate::tun::windows::protect_socket(std::os::windows::io::AsRawSocket::as_raw_socket(&socket), addr.ip())?;
     let stream = socket
         .connect(addr)
         .await
@@ -74,6 +76,15 @@ pub async fn connect_tcp(addr: SocketAddr) -> io::Result<BoxedStream> {
 pub struct DnsAnswer {
     pub addrs: Vec<IpAddr>,
     pub rcode: String,
+}
+
+pub async fn resolve_socket_addrs(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    #[cfg(windows)]
+    if crate::tun::windows::active() {
+        return Ok(crate::dns::resolve_host(host).await?.into_iter()
+            .map(|ip| SocketAddr::new(ip, port)).collect());
+    }
+    Ok(tokio::net::lookup_host((host, port)).await?.collect())
 }
 
 fn rcode_name(code: u8) -> &'static str {
@@ -106,6 +117,8 @@ pub async fn dns_query(server: SocketAddr, name: &str, qtype: u16) -> io::Result
     };
     #[cfg(target_os = "android")]
     crate::jni::protect_fd(socket.as_raw_fd());
+    #[cfg(windows)]
+    crate::tun::windows::protect_socket(std::os::windows::io::AsRawSocket::as_raw_socket(&socket), server.ip())?;
     socket.connect(server).await?;
 
     let query = build_query(name, qtype);

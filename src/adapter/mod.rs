@@ -141,6 +141,8 @@ impl Outbound for DirectOutbound {
             };
             #[cfg(target_os = "android")]
             crate::jni::protect_fd(std::os::fd::AsRawFd::as_raw_fd(&socket));
+            #[cfg(windows)]
+            crate::tun::windows::protect_socket(std::os::windows::io::AsRawSocket::as_raw_socket(&socket), addr.ip())?;
             match socket.connect(addr).await {
                 Ok(()) => return Ok(Box::new(DirectPacketConn { socket })),
                 Err(e) => last_error = Some(e),

@@ -401,6 +401,8 @@ impl WireguardOutbound {
             "0.0.0.0:0".parse().unwrap()
         };
         let socket = tokio::net::UdpSocket::bind(bind).await?;
+        #[cfg(windows)]
+        crate::tun::windows::protect_socket(std::os::windows::io::AsRawSocket::as_raw_socket(&socket), addr.ip())?;
         #[cfg(unix)]
         #[cfg(target_os = "android")]
         crate::jni::protect_fd(std::os::fd::AsRawFd::as_raw_fd(&socket));
