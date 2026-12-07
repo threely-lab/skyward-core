@@ -47,8 +47,8 @@ pub(crate) async fn install_geo(engine: &Engine, home: &std::path::Path, resourc
 
 /// Build an engine from a config and install it as the active one.
 pub async fn apply_config(config: Config, config_path: PathBuf, data_dir: PathBuf) -> Arc<Engine> {
-    let engine = Arc::new(Engine::new(config, traffic(), &data_dir).await);
     crate::geo::maintenance::stop();
+    let engine = Arc::new(Engine::new(config, traffic(), &data_dir).await);
     if let Some(previous) = ENGINE.write().await.replace(engine.clone()) {
         previous.providers.stop_refresh();
     }
