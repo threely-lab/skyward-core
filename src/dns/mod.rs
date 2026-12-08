@@ -395,6 +395,34 @@ mod tests {
         assert_eq!(result.unwrap(), vec!["192.0.2.1".parse::<IpAddr>().unwrap(), "2001:db8::1".parse().unwrap()]);
     }
 
+    async fn configured_bootstrap_reaches_encrypted_upstream(scheme: &str) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (silent, silent_task) = dns_server(&[]).await;
+        let (live, live_task) = dns_server(&[(1, &[127, 0, 0, 1])]).await;
+        let config: DnsConfig = serde_yaml::from_str(&format!(
+            "nameserver: ['{scheme}://bootstrap.skyward.invalid:{port}']\n\
+             default-nameserver: ['{silent}', '{live}']\n"
+        )).unwrap();
+        let resolver = Resolver::new(config);
+        let lookup = tokio::spawn(async move { resolver.resolve("example.invalid").await });
+        let accepted = tokio::time::timeout(Duration::from_secs(1), listener.accept()).await;
+        lookup.abort();
+        silent_task.abort();
+        live_task.abort();
+        assert!(accepted.is_ok(), "{scheme}: configured bootstrap DNS was ignored or blocked by the silent first server/AAAA query");
+    }
+
+    #[tokio::test]
+    async fn doh_uses_configured_bootstrap_without_waiting_for_a_silent_server() {
+        configured_bootstrap_reaches_encrypted_upstream("https").await;
+    }
+
+    #[tokio::test]
+    async fn dot_uses_configured_bootstrap_without_waiting_for_a_silent_server() {
+        configured_bootstrap_reaches_encrypted_upstream("tls").await;
+    }
+
     #[tokio::test]
     async fn empty_records_from_one_upstream_do_not_hide_another_answer() {
         let (empty, empty_task) = dns_server(&[(1, &[]), (28, &[])]).await;
