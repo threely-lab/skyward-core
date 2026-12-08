@@ -312,7 +312,7 @@ impl Resolver {
             return vec!["https://223.5.5.5/dns-query".into(), "https://1.1.1.1/dns-query".into()];
         }
         config.nameserver.iter().chain(&config.fallback).flat_map(|server| {
-            if server == "system" {
+            if matches!(server.as_str(), "system" | "system://") {
                 self.system_servers.read().unwrap().clone()
             } else {
                 vec![server.clone()]
