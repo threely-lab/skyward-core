@@ -27,6 +27,25 @@ pub struct DialChain {
     pub names: Arc<Vec<String>>,
 }
 
+#[derive(Clone)]
+pub struct DnsRoute {
+    outbound: Arc<dyn Outbound>,
+    chain: DialChain,
+}
+
+impl DnsRoute {
+    pub(crate) fn new(outbound: Arc<dyn Outbound>, chain: DialChain) -> Self {
+        Self { outbound, chain }
+    }
+
+    pub(crate) async fn connect(&self, addr: SocketAddr) -> io::Result<BoxedStream> {
+        let target = TargetAddr::Ip(addr.ip(), addr.port());
+        DIAL_CHAIN
+            .scope(self.chain.clone(), self.outbound.connect(&target))
+            .await
+    }
+}
+
 tokio::task_local! {
     pub static DIAL_CHAIN: DialChain;
 }

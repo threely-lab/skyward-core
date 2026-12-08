@@ -29,7 +29,52 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
 
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2])) {
+                decoded.push(high * 16 + low);
+                index += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+fn hex(value: u8) -> Option<u8> {
+    match value {
+        b'0'..=b'9' => Some(value - b'0'),
+        b'a'..=b'f' => Some(value - b'a' + 10),
+        b'A'..=b'F' => Some(value - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn split_fragment(server: &str) -> io::Result<(&str, Option<String>)> {
+    let Some((endpoint, fragment)) = server.split_once('#') else {
+        return Ok((server, None));
+    };
+    let mut proxy = None;
+    for option in fragment.split('&') {
+        if option.is_empty() || option.contains('=') {
+            return Err(invalid("unsupported DNS upstream options"));
+        }
+        proxy = Some(percent_decode(option));
+    }
+    if proxy.as_deref().map_or(true, str::is_empty) {
+        return Err(invalid("unsupported DNS upstream options"));
+    }
+    Ok((endpoint, proxy))
+}
+
 fn parse(server: &str) -> io::Result<Upstream> {
+    let (server, _) = split_fragment(server)?;
     let address = |value: &str, port: u16| {
         value
             .parse::<SocketAddr>()
@@ -51,7 +96,7 @@ fn parse(server: &str) -> io::Result<Upstream> {
     let authority = uri
         .authority()
         .ok_or_else(|| invalid("missing DNS upstream host"))?;
-    if authority.as_str().contains('@') || server.contains('#') {
+    if authority.as_str().contains('@') {
         return Err(invalid("unsupported DNS upstream options"));
     }
     let host = uri
@@ -81,6 +126,10 @@ fn parse(server: &str) -> io::Result<Upstream> {
     }
 }
 
+pub(super) fn proxy_name(server: &str) -> Option<String> {
+    split_fragment(server).ok().and_then(|(_, proxy)| proxy)
+}
+
 pub(super) async fn query(
     server: &str,
     name: &str,
@@ -88,11 +137,30 @@ pub(super) async fn query(
     bootstrap_servers: &[String],
 ) -> io::Result<DnsAnswer> {
     let upstream = parse(server)?;
+    let route = match proxy_name(server) {
+        Some(name) => {
+            let engine = crate::runtime_state::engine()
+                .await
+                .ok_or_else(|| invalid(format!("DNS proxy '{}' is unavailable", name)))?;
+            Some(engine.outbounds.dns_route(&name).await?)
+        }
+        None => None,
+    };
+    if route.is_some() && matches!(&upstream, Upstream::Udp(_) | Upstream::Tcp(_)) {
+        return Err(invalid("DNS proxy routing requires an encrypted DNS upstream"));
+    }
     tokio::time::timeout(Duration::from_secs(8), async {
         let packet = build_query(name, qtype);
         match upstream {
-            Upstream::Udp(addr) => crate::net::dns_query(addr, name, qtype).await,
-            Upstream::Tcp(addr) => exchange(&Upstream::Tcp(addr), addr, &packet).await,
+            Upstream::Udp(addr) if route.is_none() => {
+                crate::net::dns_query(addr, name, qtype).await
+            }
+            Upstream::Udp(addr) => {
+                exchange(&Upstream::Tcp(addr), addr, &packet, route.as_ref()).await
+            }
+            Upstream::Tcp(addr) => {
+                exchange(&Upstream::Tcp(addr), addr, &packet, route.as_ref()).await
+            }
             Upstream::Tls { ref host, port } | Upstream::Https { ref host, port, .. } => {
                 let addresses = if let Ok(ip) = host.parse::<IpAddr>() {
                     vec![ip]
@@ -101,7 +169,7 @@ pub(super) async fn query(
                 };
                 let mut last = invalid("DNS upstream has no address");
                 for ip in addresses {
-                    match exchange(&upstream, SocketAddr::new(ip, port), &packet).await {
+                    match exchange(&upstream, SocketAddr::new(ip, port), &packet, route.as_ref()).await {
                         Ok(answer) => return Ok(answer),
                         Err(error) => last = error,
                     }
@@ -143,7 +211,7 @@ async fn bootstrap(host: &str, servers: &[String]) -> io::Result<Vec<IpAddr>> {
                     };
                     match upstream {
                         Upstream::Udp(_) => crate::net::dns_query(address, &host, qtype).await,
-                        _ => exchange(&upstream, address, &build_query(&host, qtype)).await,
+                        _ => exchange(&upstream, address, &build_query(&host, qtype), None).await,
                     }
                 };
                 let query = tokio::time::timeout(Duration::from_secs(2), query);
@@ -188,8 +256,16 @@ async fn bootstrap(host: &str, servers: &[String]) -> io::Result<Vec<IpAddr>> {
     Ok(addresses)
 }
 
-async fn exchange(upstream: &Upstream, addr: SocketAddr, packet: &[u8]) -> io::Result<DnsAnswer> {
-    let stream = crate::net::connect_tcp(addr).await?;
+async fn exchange(
+    upstream: &Upstream,
+    addr: SocketAddr,
+    packet: &[u8],
+    route: Option<&crate::net::DnsRoute>,
+) -> io::Result<DnsAnswer> {
+    let stream = match route {
+        Some(route) => route.connect(addr).await?,
+        None => crate::net::connect_tcp(addr).await?,
+    };
     let mut stream = match upstream {
         Upstream::Tls { host, .. } | Upstream::Https { host, .. } => {
             connect_tls_http1(host, stream, true).await?
@@ -405,11 +481,24 @@ mod tests {
                 path: "/dns-query?x=1".into(),
             }
         );
+        assert_eq!(
+            proxy_name("https://8.8.8.8/dns-query#%E9%BB%98%E8%AE%A4%E4%BB%A3%E7%90%86"),
+            Some("默认代理".into())
+        );
+        assert_eq!(
+            parse("https://8.8.8.8/dns-query#默认代理").unwrap(),
+            Upstream::Https {
+                host: "8.8.8.8".into(),
+                port: 443,
+                path: "/dns-query".into(),
+            }
+        );
         for value in [
             "http://1.1.1.1/dns-query",
             "quic://1.1.1.1",
             "https://user@dns.example/path",
-            "https://dns.example/#h3",
+            "https://dns.example/dns-query#",
+            "https://dns.example/dns-query#Proxy&h3=true",
         ] {
             assert!(parse(value).is_err(), "{value}");
         }

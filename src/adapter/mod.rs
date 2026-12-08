@@ -762,6 +762,15 @@ impl OutboundManager {
         crate::net::DIAL_CHAIN.scope(chain, outbound.connect(target)).await
     }
 
+    pub async fn dns_route(&self, name: &str) -> io::Result<crate::net::DnsRoute> {
+        let (name, _) = self.resolve_detailed(name, None, None, false, true).await;
+        let outbound = self.outbound(&name).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, format!("no such proxy '{}'", name))
+        })?;
+        let chain = self.build_chain(&name).await?;
+        Ok(crate::net::DnsRoute::new(outbound, chain))
+    }
+
     /// UDP variant: the dialer-proxy hook only covers TCP-based transports.
     /// QUIC/WireGuard datagram sockets cannot be chained, so refuse rather
     /// than silently dial direct.
