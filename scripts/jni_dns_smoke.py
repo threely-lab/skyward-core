@@ -1,6 +1,7 @@
 import http.server
 import json
 from pathlib import Path
+import shutil
 import socketserver
 import struct
 import subprocess
@@ -36,12 +37,15 @@ class Origin(http.server.BaseHTTPRequestHandler):
 def main():
     library = Path(sys.argv[1]).resolve()
     root = Path(__file__).resolve().parent.parent
+    with_geo = '--with-geo' in sys.argv[2:]
+    app_geo = Path(sys.argv[sys.argv.index('--geo-dir') + 1]) if '--geo-dir' in sys.argv else None
     servers = []
     try:
         origins = []
         resolvers = []
         port = 0
-        for host, public in [("127.0.0.1", "8.8.8.8"), ("127.0.0.2", "1.1.1.1")]:
+        addresses = ['89.160.20.128', '81.2.69.142'] if with_geo else ['8.8.8.8', '1.1.1.1']
+        for host, public in zip(['127.0.0.1', '127.0.0.2'], addresses):
             origin = http.server.ThreadingHTTPServer((host, port), Origin)
             servers.append(origin)
             port = origin.server_port
@@ -63,6 +67,13 @@ def main():
 
         with tempfile.TemporaryDirectory(prefix="skyward-jni-dns-") as temporary:
             directory = Path(temporary)
+            if with_geo:
+                fixtures = root / 'tests/fixtures/maxmind'
+                shutil.copyfile(fixtures / 'GeoIP2-City-Test.mmdb', directory / 'GEOIP.metadb')
+                shutil.copyfile(fixtures / 'GeoLite2-ASN-Test.mmdb', directory / 'ASN.mmdb')
+            if app_geo:
+                for name in ['GEOIP.metadb', 'ASN.mmdb']:
+                    shutil.copyfile(app_geo / name, directory / name)
             classes = directory / "classes"
             classes.mkdir()
             sources = list((root / "jni/java/com/follow/clash/core/mobile").glob("*.java"))
@@ -145,6 +156,22 @@ def main():
                     continue
                 if check in origins:
                     assert actual.get("body") == f"ip={check}", response
+                    if app_geo:
+                        geo = actual['geo']
+                        assert geo['ip'] == check, response
+                        assert geo['country-code'] == ('US' if check == origins[0] else 'AU'), response
+                        assert geo['asn'] == (15169 if check == origins[0] else 13335), response
+                        assert geo['organization'] == ('GOOGLE' if check == origins[0] else 'CLOUDFLARENET'), response
+                    if with_geo:
+                        geo = actual['geo']
+                        assert geo['ip'] == check, response
+                        assert geo['country-code'] == ('SE' if check == origins[0] else 'GB'), response
+                        if check == origins[0]:
+                            assert geo['asn'] == 29518, response
+                            assert geo['organization'] == 'Bredband2 AB', response
+                        else:
+                            assert geo['city'] == '伦敦', response
+                            assert geo['asn'] is None, response
                 elif check is None:
                     assert actual.get("error") == "probe failed", response
                 else:

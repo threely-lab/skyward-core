@@ -30,9 +30,10 @@ pub(super) fn handle(call: &MethodCall) -> Vec<u8> {
         } else {
             6000
         });
-        let answer = match crate::runtime_state::engine().await {
+        let engine = crate::runtime_state::engine().await;
+        let answer = match engine.as_ref() {
             Some(engine) => {
-                let env = Arc::new(ProbeEnv::new(engine, params.proxy_name, timeout));
+                let env = Arc::new(ProbeEnv::new(engine.clone(), params.proxy_name, timeout));
                 lookup(env, params.urls, timeout).await
             }
             None => None,
@@ -40,6 +41,7 @@ pub(super) fn handle(call: &MethodCall) -> Vec<u8> {
         match answer {
             Some((url, body, delay)) => json!({
                 "url": url, "body": body, "delay": delay, "chains": [],
+                "geo": public_ip(&body).and_then(|ip| engine.as_ref().map(|engine| engine.geo.lookup(ip))),
                 "core-epoch": epoch, "picks-version": version,
             }),
             None => json!({
@@ -104,9 +106,14 @@ fn start_source(
 }
 
 fn mentions_public_ip(body: &str) -> bool {
+    public_ip(body).is_some()
+}
+
+fn public_ip(body: &str) -> Option<IpAddr> {
     body.split(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != ':')
         .filter_map(|token| token.parse::<IpAddr>().ok())
-        .any(|ip| {
+        .find(|ip| {
+            let ip = *ip;
             let ip = match ip {
                 IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
                 _ => ip,

@@ -22,7 +22,7 @@ on:
   workflow_dispatch:
     inputs:
       refresh_lock:
-        description: 'Resolve the reviewed ruzstd security update and upload Cargo.lock'
+        description: 'Resolve reviewed manifest changes and upload Cargo.lock'
         type: boolean
         default: false
 
@@ -46,7 +46,7 @@ jobs:
           key: windows-rust-x64
       - name: Resolve reviewed dependency update
         if: inputs.refresh_lock
-        run: cargo update -p ruzstd --precise 0.9.1
+        run: cargo update --workspace
       - name: Test proxy security boundaries
         run: cargo test --locked --test security_boundaries
       - name: Test core security and desktop regressions
@@ -97,7 +97,7 @@ jobs:
 
       - name: Resolve reviewed dependency update
         if: inputs.refresh_lock
-        run: cargo update -p ruzstd --precise 0.9.1
+        run: cargo update --workspace
 
       - name: Upload resolved lockfile
         if: inputs.refresh_lock
@@ -117,6 +117,20 @@ jobs:
 
       - name: Verify Android system DNS bridge through JNI
         run: python scripts/jni_dns_smoke.py target/release/libskyward_core.so
+
+      - name: Verify bundled MMDB and ASN through JNI with VPN off
+        run: python scripts/jni_dns_smoke.py target/release/libskyward_core.so --with-geo
+
+      - name: Read production Android Geo assets
+        uses: actions/checkout@v4
+        with:
+          repository: threely-lab/Skyward
+          ref: 835f0bfdff1f0bd421fe17f8cb09f1c7d319442c
+          path: .app-geo
+          sparse-checkout: assets/data
+
+      - name: Verify Meta country records and production ASN with VPN off
+        run: python scripts/jni_dns_smoke.py target/release/libskyward_core.so --geo-dir .app-geo/assets/data
 
       - name: Smoke test the binary
         run: |

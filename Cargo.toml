@@ -24,6 +24,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 regex = "1"
 ipnet = "2"
+maxminddb = { version = "0.33", default-features = false }
 aes-gcm = "0.10"
 chacha20poly1305 = "0.10"
 md-5 = "0.10"

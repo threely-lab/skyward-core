@@ -80,7 +80,7 @@ static TASKS: Mutex<Tasks> = Mutex::new(Tasks {
     worker: None,
     manual: Vec::new(),
 });
-static CLAIMED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+static CLAIMED: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
 static UPDATES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static WAIT_FOR_VPN: AtomicBool = AtomicBool::new(cfg!(target_os = "android"));
 static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
@@ -332,8 +332,9 @@ mod tests {
             &dir,
         )
         .await;
-        assert!(due(&engine, &dir, Resource::GeoIp));
-        assert!(due(&engine, &dir, Resource::GeoSite));
+        for resource in Resource::ALL {
+            assert!(due(&engine, &dir, resource));
+        }
     }
 
     #[tokio::test]
@@ -374,10 +375,37 @@ mod tests {
     #[test]
     fn duplicate_updates_are_rejected_and_cancel_releases_the_claim() {
         let _guard = crate::runtime_state::TEST_LOCK.lock().unwrap();
-        let update = Completion::claim(Resource::GeoIp).unwrap();
-        assert!(Completion::claim(Resource::GeoIp).is_err());
-        drop(update);
-        assert!(Completion::claim(Resource::GeoIp).is_ok());
+        for resource in Resource::ALL {
+            let update = Completion::claim(resource).unwrap();
+            assert!(Completion::claim(resource).is_err());
+            drop(update);
+            assert!(Completion::claim(resource).is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn bundled_mmdb_and_asn_use_configured_urls_and_update_intervals() {
+        let dir = std::env::temp_dir().join(format!("skyward-mmdb-due-{}", rand::random::<u64>()));
+        let geo = super::super::GeoData::default();
+        Resource::Mmdb.install(&dir, include_bytes!("../../tests/fixtures/maxmind/GeoIP2-Country-Test.mmdb"), &geo).unwrap();
+        Resource::Asn.install(&dir, include_bytes!("../../tests/fixtures/maxmind/GeoLite2-ASN-Test.mmdb"), &geo).unwrap();
+        let engine = Engine::new(crate::config::Config::default(), Arc::new(crate::common::TrafficStats::default()), &dir).await;
+        for resource in [Resource::Mmdb, Resource::Asn] {
+            assert!(!due(&engine, &dir, resource));
+            let file = std::fs::OpenOptions::new().write(true).open(resource.path(&dir)).unwrap();
+            file.set_times(std::fs::FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(48 * 3600))).unwrap();
+            assert!(due(&engine, &dir, resource));
+            patch(&engine, &serde_json::json!({"geo-auto-update": false}));
+            assert!(!due(&engine, &dir, resource));
+            patch(&engine, &serde_json::json!({"geo-auto-update": true}));
+            drop(file);
+        }
+        assert!(download_url(&engine, Resource::Mmdb).ends_with("/geoip.metadb"));
+        assert!(download_url(&engine, Resource::Asn).ends_with("/GeoLite2-ASN.mmdb"));
+        patch(&engine, &serde_json::json!({"geox-url": {"mmdb": "https://example.com/country", "asn": "https://example.com/asn"}}));
+        assert_eq!(download_url(&engine, Resource::Mmdb), "https://example.com/country");
+        assert_eq!(download_url(&engine, Resource::Asn), "https://example.com/asn");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

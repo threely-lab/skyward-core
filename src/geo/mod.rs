@@ -1,7 +1,4 @@
-//! Loading of mihomo's `geoip.dat` / `geosite.dat` (protobuf) and geodata
-//! matching helpers. The wire format comes from
-//! `component/geodata/router/config.proto` on the Go branch; only the fields
-//! needed for routing are decoded.
+//! Protobuf routing databases and MMDB country, location and ASN lookups.
 
 use std::fs;
 use std::net::IpAddr;
@@ -9,6 +6,9 @@ use std::path::Path;
 use std::sync::RwLock;
 
 pub mod maintenance;
+mod mmdb;
+
+pub use mmdb::MmdbDatabase;
 
 use ipnet::IpNet;
 use regex::Regex;
@@ -101,38 +101,46 @@ impl GeoSiteDatabase {
 pub struct GeoData {
     pub geoip: GeoIpDatabase,
     pub geosite: GeoSiteDatabase,
+    pub mmdb: MmdbDatabase,
+    pub asn: MmdbDatabase,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Resource { GeoIp, GeoSite }
+pub(crate) enum Resource { GeoIp, GeoSite, Mmdb, Asn }
 
 impl Resource {
-    const ALL: [Self; 2] = [Self::GeoIp, Self::GeoSite];
+    const ALL: [Self; 4] = [Self::GeoIp, Self::GeoSite, Self::Mmdb, Self::Asn];
 
     pub(crate) fn parse(name: &str) -> Result<Self, String> {
         match name.to_ascii_uppercase().as_str() {
             "GEOIP" => Ok(Self::GeoIp),
             "GEOSITE" => Ok(Self::GeoSite),
+            "MMDB" => Ok(Self::Mmdb),
+            "ASN" => Ok(Self::Asn),
             _ => Err(format!("unsupported geo resource: {}", name)),
         }
     }
 
     fn name(self) -> &'static str {
-        match self { Self::GeoIp => "GEOIP", Self::GeoSite => "GEOSITE" }
+        match self { Self::GeoIp => "GEOIP", Self::GeoSite => "GEOSITE", Self::Mmdb => "MMDB", Self::Asn => "ASN" }
     }
 
     fn file(self) -> &'static str {
-        match self { Self::GeoIp => "geoip.dat", Self::GeoSite => "geosite.dat" }
+        match self { Self::GeoIp => "geoip.dat", Self::GeoSite => "geosite.dat", Self::Mmdb => "geoip.metadb", Self::Asn => "GeoLite2-ASN.mmdb" }
+    }
+
+    fn legacy_file(self) -> &'static str {
+        match self { Self::GeoIp => "GEOIP.dat", Self::GeoSite => "GEOSITE.dat", Self::Mmdb => "GEOIP.metadb", Self::Asn => "ASN.mmdb" }
     }
 
     fn path(self, dir: &Path) -> std::path::PathBuf {
-        let legacy = dir.join(format!("{}.dat", self.name()));
+        let legacy = dir.join(self.legacy_file());
         let current = dir.join(self.file());
         if current.is_file() || !legacy.is_file() { current } else { legacy }
     }
 
     fn loaded(self, geo: &GeoData) -> bool {
-        match self { Self::GeoIp => !geo.geoip.is_empty(), Self::GeoSite => !geo.geosite.is_empty() }
+        match self { Self::GeoIp => !geo.geoip.is_empty(), Self::GeoSite => !geo.geosite.is_empty(), Self::Mmdb => geo.mmdb.is_loaded(), Self::Asn => geo.asn.is_loaded() }
     }
 
     fn decode(self, bytes: &[u8]) -> Result<GeoData, String> {
@@ -140,6 +148,8 @@ impl Resource {
         match self {
             Self::GeoIp => geo.geoip = parse_geoip_list(bytes)?,
             Self::GeoSite => geo.geosite = parse_geosite_list(bytes)?,
+            Self::Mmdb => geo.mmdb = MmdbDatabase::decode(bytes, false)?,
+            Self::Asn => geo.asn = MmdbDatabase::decode(bytes, true)?,
         }
         if !self.loaded(&geo) { return Err(format!("empty {} database", self.name())); }
         Ok(geo)
@@ -165,6 +175,8 @@ impl Resource {
         match self {
             Self::GeoIp => *geo.geoip.entries.write().unwrap_or_else(|e| e.into_inner()) = decoded.geoip.entries.into_inner().unwrap_or_else(|e| e.into_inner()),
             Self::GeoSite => *geo.geosite.entries.write().unwrap_or_else(|e| e.into_inner()) = decoded.geosite.entries.into_inner().unwrap_or_else(|e| e.into_inner()),
+            Self::Mmdb => geo.mmdb.replace(decoded.mmdb),
+            Self::Asn => geo.asn.replace(decoded.asn),
         }
         Ok(())
     }
@@ -183,7 +195,7 @@ impl GeoData {
         let mut data = Self::default();
         let read = |resource: Resource| -> Option<GeoData> {
             for dir in dirs {
-                for name in [resource.file().to_string(), format!("{}.dat", resource.name())] {
+                for name in [resource.file(), resource.legacy_file()] {
                     if let Ok(bytes) = fs::read(dir.join(&name)) {
                         match resource.decode(&bytes) {
                             Ok(geo) => {
@@ -203,7 +215,29 @@ impl GeoData {
         if let Some(geo) = read(Resource::GeoSite) {
             data.geosite = geo.geosite;
         }
+        if let Some(geo) = read(Resource::Mmdb) {
+            data.mmdb = geo.mmdb;
+        }
+        if let Some(geo) = read(Resource::Asn) {
+            data.asn = geo.asn;
+        }
         data
+    }
+
+    pub fn lookup(&self, ip: IpAddr) -> serde_json::Value {
+        let country = self.mmdb.lookup(ip);
+        let asn = self.asn.lookup(ip);
+        let code = country_code(&country).or_else(|| self.geoip.lookup(ip));
+        serde_json::json!({
+            "ip": ip.to_string(),
+            "country-code": code,
+            "region": country.pointer("/subdivisions/0/names/zh-CN").or_else(|| country.pointer("/subdivisions/0/names/en")),
+            "city": country.pointer("/city/names/zh-CN").or_else(|| country.pointer("/city/names/en")),
+            "latitude": country.pointer("/location/latitude"),
+            "longitude": country.pointer("/location/longitude"),
+            "organization": asn.get("autonomous_system_organization"),
+            "asn": asn.get("autonomous_system_number"),
+        })
     }
 
     pub fn geoip_is_lan(ip: IpAddr) -> bool {
@@ -215,6 +249,15 @@ impl GeoData {
         };
         ranges.iter().filter_map(|s| IpNet::from_str(s).ok()).any(|n| n.contains(&ip))
     }
+}
+
+fn country_code(value: &serde_json::Value) -> Option<String> {
+    value.pointer("/country/iso_code").and_then(|v| v.as_str())
+        .or_else(|| value.as_str())
+        .or_else(|| value.as_array()?.iter().filter_map(|v| v.as_str())
+            .find(|code| code.len() == 2 && code.bytes().all(|c| c.is_ascii_alphabetic())))
+        .filter(|code| code.len() == 2 && code.bytes().all(|c| c.is_ascii_alphabetic()))
+        .map(str::to_ascii_uppercase)
 }
 
 // --- minimal protobuf wire reader -------------------------------------------------
@@ -404,6 +447,66 @@ fn parse_domain(data: &[u8]) -> Result<(DomainType, String), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const COUNTRY: &[u8] = include_bytes!("../../tests/fixtures/maxmind/GeoIP2-Country-Test.mmdb");
+    const CITY: &[u8] = include_bytes!("../../tests/fixtures/maxmind/GeoIP2-City-Test.mmdb");
+    const ASN: &[u8] = include_bytes!("../../tests/fixtures/maxmind/GeoLite2-ASN-Test.mmdb");
+
+    #[test]
+    fn meta_country_records_accept_strings_and_country_arrays() {
+        for (record, code) in [
+            (serde_json::json!("cn"), Some("CN")),
+            (serde_json::json!(["us", "google"]), Some("US")),
+            (serde_json::json!(["cloudflare", "au"]), Some("AU")),
+            (serde_json::json!({"country": {"iso_code": "GB"}}), Some("GB")),
+            (serde_json::json!(["private", "cloudflare"]), None),
+            (serde_json::Value::Null, None),
+        ] {
+            assert_eq!(country_code(&record).as_deref(), code);
+        }
+    }
+
+    #[test]
+    fn bundled_country_and_asn_load_without_routing_databases() {
+        let dir = std::env::temp_dir().join(format!("skyward-mmdb-{}", rand::random::<u64>()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("GEOIP.metadb"), COUNTRY).unwrap();
+        fs::write(dir.join("ASN.mmdb"), ASN).unwrap();
+        let geo = GeoData::load(&dir);
+        assert!(geo.geoip.is_empty() && geo.geosite.is_empty());
+        let record = geo.lookup("89.160.20.128".parse().unwrap());
+        assert_eq!(record["country-code"], "SE");
+        assert_eq!(record["asn"], 29518);
+        assert_eq!(record["organization"], "Bredband2 AB");
+        assert_eq!(geo.lookup("::ffff:89.160.20.128".parse().unwrap())["asn"], 29518);
+        assert_eq!(geo.lookup("2001:218::".parse().unwrap())["country-code"], "JP");
+        assert_eq!(geo.lookup("2001:1700::".parse().unwrap())["asn"], 6730);
+        assert!(geo.lookup("127.0.0.1".parse().unwrap())["country-code"].is_null());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn mmdb_hot_updates_preserve_valid_files_and_reject_wrong_types() {
+        let dir = std::env::temp_dir().join(format!("skyward-mmdb-update-{}", rand::random::<u64>()));
+        let geo = GeoData::default();
+        Resource::Mmdb.install(&dir, COUNTRY, &geo).unwrap();
+        Resource::Asn.install(&dir, ASN, &geo).unwrap();
+        for (resource, bytes, wrong) in [(Resource::Mmdb, COUNTRY, ASN), (Resource::Asn, ASN, CITY)] {
+            for invalid in [b"".as_slice(), b"invalid database".as_slice(), &bytes[..bytes.len()/2], wrong] {
+                assert!(resource.install(&dir, invalid, &geo).is_err());
+                assert_eq!(fs::read(resource.path(&dir)).unwrap(), bytes);
+            }
+        }
+        assert_eq!(geo.lookup("89.160.20.128".parse().unwrap())["asn"], 29518);
+        Resource::Mmdb.install(&dir, CITY, &geo).unwrap();
+        let record = geo.lookup("81.2.69.142".parse().unwrap());
+        assert_eq!(record["region"], "英格兰");
+        assert_eq!(record["city"], "伦敦");
+        assert_eq!(record["latitude"], 51.5142);
+        assert_eq!(GeoData::load(&dir).lookup("81.2.69.142".parse().unwrap()), record);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn loads_uppercase_app_assets_on_case_sensitive_filesystems() {
