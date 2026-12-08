@@ -15,7 +15,7 @@ impl MmdbDatabase {
     }
 
     pub(super) fn decode(bytes: &[u8], asn: bool) -> Result<Self, String> {
-        let reader = maxminddb::Reader::from_source(bytes.to_vec()).map_err(|e| e.to_string())?;
+        let reader = maxminddb::Reader::from_source(bytes).map_err(|e| e.to_string())?;
         let kind = reader.metadata().database_type.to_ascii_lowercase();
         if reader.metadata().node_count == 0
             || if asn {
@@ -29,6 +29,27 @@ impl MmdbDatabase {
                 reader.metadata().database_type
             ));
         }
+        let mut source = bytes.to_vec();
+        if kind.starts_with("meta-") && reader.metadata().description.is_empty() {
+            // Meta omits descriptive metadata. Fill only that field in memory so
+            // verify() still checks the complete tree, pointers and data section.
+            let marker = b"\xab\xcd\xefMaxMind.com";
+            let start = bytes
+                .windows(marker.len())
+                .rposition(|v| v == marker)
+                .ok_or("missing MMDB metadata")?
+                + marker.len();
+            let empty = b"\x4bdescription\xe0";
+            let offset = bytes[start..]
+                .windows(empty.len())
+                .position(|v| v == empty)
+                .ok_or("unsupported Meta description encoding")?
+                + start
+                + empty.len()
+                - 1;
+            source.splice(offset..=offset, b"\xe1\x42en\x44Meta".iter().copied());
+        }
+        let reader = maxminddb::Reader::from_source(source).map_err(|e| e.to_string())?;
         reader.verify().map_err(|e| e.to_string())?;
         Ok(Self {
             reader: RwLock::new(Some(reader)),
@@ -58,5 +79,57 @@ impl MmdbDatabase {
                     .flatten()
             })
             .unwrap_or(serde_json::Value::Null)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn meta(record: &[u8]) -> Vec<u8> {
+        fn string(value: &str) -> Vec<u8> {
+            let mut bytes = vec![0x40 | value.len() as u8];
+            bytes.extend_from_slice(value.as_bytes());
+            bytes
+        }
+        let mut bytes = vec![0, 0, 17, 0, 0, 17];
+        bytes.extend_from_slice(&[0; 16]);
+        bytes.extend_from_slice(record);
+        bytes.extend_from_slice(b"\xab\xcd\xefMaxMind.com\xe9");
+        for (key, value) in [
+            ("binary_format_major_version", vec![0xa1, 2]),
+            ("binary_format_minor_version", vec![0xa0]),
+            ("build_epoch", vec![1, 2, 1]),
+            ("database_type", string("Meta-geoip0")),
+            ("description", vec![0xe0]),
+            ("ip_version", vec![0xa1, 4]),
+            ("languages", vec![0, 4]),
+            ("node_count", vec![0xc1, 1]),
+            ("record_size", vec![0xa1, 24]),
+        ] {
+            bytes.extend(string(key));
+            bytes.extend(value);
+        }
+        bytes
+    }
+
+    #[test]
+    fn meta_without_description_loads_strings_and_arrays_but_rejects_corrupt_data() {
+        for (record, expected) in [
+            (b"\x42cn".as_slice(), serde_json::json!("cn")),
+            (
+                b"\x02\x04\x42us\x46google".as_slice(),
+                serde_json::json!(["us", "google"]),
+            ),
+        ] {
+            let database = meta(record);
+            let reader = MmdbDatabase::decode(&database, false).unwrap();
+            assert_eq!(reader.lookup("8.8.8.8".parse().unwrap()), expected);
+            assert!(MmdbDatabase::decode(&database, true).is_err());
+        }
+        assert!(MmdbDatabase::decode(&meta(&[0xff]), false).is_err());
+        let mut invalid_pointer = meta(b"\x42cn");
+        invalid_pointer[5] = 255;
+        assert!(MmdbDatabase::decode(&invalid_pointer, false).is_err());
     }
 }
