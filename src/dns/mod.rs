@@ -185,6 +185,7 @@ impl Resolver {
 
         let generation = self.generation.load(Ordering::Relaxed);
         let servers = self.upstreams();
+        let bootstrap_servers = Arc::new(self.config.read().unwrap().default_nameserver.clone());
         let mut failure = "no usable DNS upstreams (system DNS has not been supplied)".to_string();
         let mut addrs = Vec::new();
         let mut pending = JoinSet::new();
@@ -192,9 +193,10 @@ impl Resolver {
             for server in &servers {
                 let server = server.clone();
                 let host = host.to_string();
+                let bootstrap_servers = bootstrap_servers.clone();
                 let chain = crate::net::DIAL_CHAIN.try_with(Clone::clone).ok();
                 pending.spawn(async move {
-                    let query = upstream::query(&server, &host, qtype);
+                    let query = upstream::query(&server, &host, qtype, &bootstrap_servers);
                     let answer = match chain {
                         Some(chain) => crate::net::DIAL_CHAIN.scope(chain, query).await,
                         None => query.await,
@@ -234,7 +236,7 @@ impl Resolver {
                     (found, answer.rcode, String::new())
                 }
                 Err(error) => {
-                    failure = error.to_string();
+                    failure = format!("{server}: {error}");
                     (Vec::new(), String::new(), failure.clone())
                 }
             };
@@ -318,6 +320,15 @@ impl Resolver {
                 vec![server.clone()]
             }
         }).collect()
+    }
+
+    pub(crate) fn diagnostic_summary(&self) -> String {
+        let config = self.config.read().unwrap();
+        format!(
+            "nameserver={:?}, fallback={:?}, default-nameserver={:?}, system={:?}",
+            config.nameserver, config.fallback, config.default_nameserver,
+            self.system_servers.read().unwrap()
+        )
     }
 
     fn cached(&self, host: &str) -> Option<Vec<IpAddr>> {

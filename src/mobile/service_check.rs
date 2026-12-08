@@ -155,7 +155,7 @@ impl ProbeEnv {
         self.send(ProbeRequest::get(url, max_body)).await
     }
 
-    pub(crate) async fn get_response(&self, url: &str, max_body: i64) -> Option<(u16, String, i64)> {
+    pub(crate) async fn get_response(&self, url: &str, max_body: i64) -> Result<(u16, String, i64), String> {
         match self.get(url, max_body).await {
             ProbeResult {
                 error: None,
@@ -163,8 +163,8 @@ impl ProbeEnv {
                 body,
                 delay_ms,
                 ..
-            } => Some((status_code, body, delay_ms)),
-            _ => None,
+            } => Ok((status_code, body, delay_ms)),
+            ProbeResult { error: Some(error), .. } => Err(error.to_string()),
         }
     }
 
@@ -229,7 +229,7 @@ impl ProbeEnv {
                 Fetch::Done(result) => return result,
                 Fetch::Redirect(next_url, next_method, next_body, next_headers) => {
                     if redirects >= 10 {
-                        return ProbeResult::failed(ProbeError::Other);
+                        return ProbeResult::failed(ProbeError::Other("too many redirects".into()));
                     }
                     redirects += 1;
                     url = next_url;
@@ -254,7 +254,7 @@ impl ProbeEnv {
     ) -> Fetch {
         let started = Instant::now();
         let Some(parsed) = parse_url(url) else {
-            return Fetch::Done(ProbeResult::failed(ProbeError::Other));
+            return Fetch::Done(ProbeResult::failed(ProbeError::Other("invalid probe URL".into())));
         };
         let target = match parsed.host.parse::<std::net::IpAddr>() {
             Ok(ip) => TargetAddr::Ip(ip, parsed.port),
@@ -300,18 +300,13 @@ impl ProbeEnv {
             request.push_str(&format!("Content-Length: {}\r\n", body.len()));
         }
         request.push_str("\r\n");
-        if timed(timeout, "request", stream.write_all(request.as_bytes()))
-            .await
-            .is_err()
-        {
-            return Fetch::Done(ProbeResult::failed(ProbeError::Other));
+        if let Err(error) = timed(timeout, "request", stream.write_all(request.as_bytes())).await {
+            return Fetch::Done(ProbeResult::failed(error));
         }
-        if !body.is_empty()
-            && timed(timeout, "request_body", stream.write_all(body))
-                .await
-                .is_err()
-        {
-            return Fetch::Done(ProbeResult::failed(ProbeError::Other));
+        if !body.is_empty() {
+            if let Err(error) = timed(timeout, "request_body", stream.write_all(body)).await {
+                return Fetch::Done(ProbeResult::failed(error));
+            }
         }
 
         // Read the header block (a 512-byte read may over-read into the
@@ -322,11 +317,11 @@ impl ProbeEnv {
                 break pos + 4;
             }
             if pending.len() > 64 * 1024 {
-                return Fetch::Done(ProbeResult::failed(ProbeError::Other));
+                return Fetch::Done(ProbeResult::failed(ProbeError::Other("read_headers: response too large".into())));
             }
             let mut buf = [0u8; 4096];
             match timed(timeout, "read_headers", stream.read(&mut buf)).await {
-                Ok(0) => return Fetch::Done(ProbeResult::failed(ProbeError::Other)),
+                Ok(0) => return Fetch::Done(ProbeResult::failed(ProbeError::Other("read_headers: empty response".into()))),
                 Ok(n) => pending.extend_from_slice(&buf[..n]),
                 Err(e) => return Fetch::Done(ProbeResult::failed(e)),
             }
@@ -659,11 +654,11 @@ fn item_from(result: &ProbeResult) -> ServiceCheckItem {
         ..Default::default()
     };
     match result.error {
-        Some(ProbeError::Timeout) => {
+        Some(ProbeError::Timeout(_)) => {
             item.status = TIMEOUT.to_string();
             item.delay = 0;
         }
-        Some(ProbeError::Other) => {
+        Some(ProbeError::Other(_)) => {
             item.status = FAILED.to_string();
             item.delay = 0;
         }

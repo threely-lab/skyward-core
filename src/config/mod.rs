@@ -385,6 +385,8 @@ pub struct DnsConfig {
     pub enable: bool,
     #[serde(rename = "enhanced-mode")]
     pub enhanced_mode: String,
+    #[serde(rename = "default-nameserver")]
+    pub default_nameserver: Vec<String>,
     pub nameserver: Vec<String>,
     pub fallback: Vec<String>,
     #[serde(rename = "fake-ip-range")]
@@ -396,6 +398,7 @@ impl Default for DnsConfig {
         Self {
             enable: true,
             enhanced_mode: "redir-host".to_string(),
+            default_nameserver: Vec::new(),
             nameserver: Vec::new(),
             fallback: Vec::new(),
             fake_ip_range: None,

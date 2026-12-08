@@ -5,6 +5,7 @@ use std::time::Duration;
 use hyper::body::HttpBody;
 use hyper::{Body, Request, Uri};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::task::JoinSet;
 
 use crate::adapter::tls::connect_tls_http1;
 use crate::net::{build_query, decode_dns_answer, DnsAnswer};
@@ -80,7 +81,12 @@ fn parse(server: &str) -> io::Result<Upstream> {
     }
 }
 
-pub(super) async fn query(server: &str, name: &str, qtype: u16) -> io::Result<DnsAnswer> {
+pub(super) async fn query(
+    server: &str,
+    name: &str,
+    qtype: u16,
+    bootstrap_servers: &[String],
+) -> io::Result<DnsAnswer> {
     let upstream = parse(server)?;
     tokio::time::timeout(Duration::from_secs(8), async {
         let packet = build_query(name, qtype);
@@ -91,7 +97,7 @@ pub(super) async fn query(server: &str, name: &str, qtype: u16) -> io::Result<Dn
                 let addresses = if let Ok(ip) = host.parse::<IpAddr>() {
                     vec![ip]
                 } else {
-                    bootstrap(host).await?
+                    bootstrap(host, bootstrap_servers).await?
                 };
                 let mut last = invalid("DNS upstream has no address");
                 for ip in addresses {
@@ -108,33 +114,78 @@ pub(super) async fn query(server: &str, name: &str, qtype: u16) -> io::Result<Dn
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS upstream timed out"))?
 }
 
-async fn bootstrap(host: &str) -> io::Result<Vec<IpAddr>> {
-    let mut last = invalid("encrypted DNS bootstrap failed");
-    for (server, ip) in [
-        ("dns.alidns.com", "223.5.5.5"),
-        ("cloudflare-dns.com", "1.1.1.1"),
-    ] {
-        let upstream = Upstream::Https {
-            host: server.into(),
-            port: 443,
-            path: "/dns-query".into(),
-        };
-        let address = SocketAddr::new(ip.parse().unwrap(), 443);
+async fn bootstrap(host: &str, servers: &[String]) -> io::Result<Vec<IpAddr>> {
+    let sources: Vec<(String, Option<SocketAddr>)> = if servers.is_empty() {
+        vec![
+            ("https://dns.alidns.com/dns-query".into(), Some("223.5.5.5:443".parse().unwrap())),
+            ("https://cloudflare-dns.com/dns-query".into(), Some("1.1.1.1:443".parse().unwrap())),
+        ]
+    } else {
+        servers.iter().map(|server| (server.clone(), None)).collect()
+    };
+    let mut pending = JoinSet::new();
+    for (server, address) in sources {
         for qtype in [1, 28] {
-            let packet = build_query(host, qtype);
-            match tokio::time::timeout(
-                Duration::from_secs(2),
-                exchange(&upstream, address, &packet),
-            )
-            .await
-            {
-                Ok(Ok(answer)) if !answer.addrs.is_empty() => return Ok(answer.addrs),
-                Ok(Err(error)) => last = error,
-                _ => {}
-            }
+            let server = server.clone();
+            let host = host.to_string();
+            let chain = crate::net::DIAL_CHAIN.try_with(Clone::clone).ok();
+            pending.spawn(async move {
+                let query = async {
+                    let upstream = parse(&server)?;
+                    let address = match address {
+                        Some(address) => address,
+                        None => match &upstream {
+                            Upstream::Udp(address) | Upstream::Tcp(address) => *address,
+                            Upstream::Tls { host, port } | Upstream::Https { host, port, .. } => {
+                                SocketAddr::new(host.parse().map_err(|_| invalid("default-nameserver must use an IP address"))?, *port)
+                            }
+                        },
+                    };
+                    match upstream {
+                        Upstream::Udp(_) => crate::net::dns_query(address, &host, qtype).await,
+                        _ => exchange(&upstream, address, &build_query(&host, qtype)).await,
+                    }
+                };
+                let query = tokio::time::timeout(Duration::from_secs(2), query);
+                let answer = match chain {
+                    Some(chain) => crate::net::DIAL_CHAIN.scope(chain, query).await,
+                    None => query.await,
+                }.unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "bootstrap timed out")));
+                (server, answer)
+            });
         }
     }
-    Err(last)
+    let mut failure = "no bootstrap DNS answers".to_string();
+    let mut addresses = Vec::new();
+    let mut deadline = None;
+    loop {
+        let answer = if let Some(deadline) = deadline {
+            match tokio::time::timeout_at(deadline, pending.join_next()).await {
+                Ok(answer) => answer,
+                Err(_) => break,
+            }
+        } else {
+            pending.join_next().await
+        };
+        let Some(Ok((server, answer))) = answer else {
+            if pending.is_empty() { break; }
+            continue;
+        };
+        match answer {
+            Ok(answer) if !answer.addrs.is_empty() => {
+                addresses.extend(answer.addrs);
+                deadline.get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_millis(100));
+            }
+            Ok(answer) => failure = format!("{server}: {} returned no addresses", answer.rcode),
+            Err(error) => failure = format!("{server}: {error}"),
+        }
+    }
+    if addresses.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, format!("bootstrap {host}: {failure}")));
+    }
+    addresses.sort_unstable();
+    addresses.dedup();
+    Ok(addresses)
 }
 
 async fn exchange(upstream: &Upstream, addr: SocketAddr, packet: &[u8]) -> io::Result<DnsAnswer> {
@@ -236,7 +287,7 @@ mod tests {
             let (size, peer) = udp.recv_from(&mut buffer).await.unwrap();
             udp.send_to(&response(&buffer[..size]), peer).await.unwrap();
         });
-        let answer = query(&format!("udp://{addr}"), "example.com", 1)
+        let answer = query(&format!("udp://{addr}"), "example.com", 1, &[])
             .await
             .unwrap();
         assert_eq!(answer.addrs, vec!["192.0.2.1".parse::<IpAddr>().unwrap()]);
@@ -253,11 +304,34 @@ mod tests {
             stream.write_u16(answer.len() as u16).await.unwrap();
             stream.write_all(&answer).await.unwrap();
         });
-        let answer = query(&format!("tcp://{addr}"), "example.com", 1)
+        let answer = query(&format!("tcp://{addr}"), "example.com", 1, &[])
             .await
             .unwrap();
         assert_eq!(answer.addrs, vec!["192.0.2.1".parse::<IpAddr>().unwrap()]);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bootstrap_rejects_recursive_and_unsupported_servers_without_public_fallback() {
+        for server in ["https://bootstrap.invalid/dns-query", "quic://192.0.2.1"] {
+            let error = bootstrap("example.invalid", &[server.into()]).await.unwrap_err();
+            assert!(error.to_string().contains(server), "{error}");
+            assert!(error.to_string().contains("must use an IP address")
+                || error.to_string().contains("unsupported DNS transport"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn bootstrap_tcp_queries_keep_the_dial_chain() {
+        let chain = crate::net::DialChain {
+            hops: vec![Arc::new(crate::adapter::RejectOutbound::new("blocked"))],
+            names: Arc::new(vec!["blocked".into()]),
+        };
+        let error = crate::net::DIAL_CHAIN.scope(
+            chain,
+            bootstrap("example.invalid", &["tcp://127.0.0.1:1".into()]),
+        ).await.unwrap_err();
+        assert!(error.to_string().contains("rejected by rule"), "{error}");
     }
 
     #[test]
@@ -301,7 +375,7 @@ mod tests {
             let error = if scheme == "download" {
                 crate::fetch::fetch_url(&format!("https://{addr}/")).await.err().unwrap()
             } else {
-                query(&format!("{scheme}://{addr}/"), "example.com", 1).await.err().unwrap()
+                query(&format!("{scheme}://{addr}/"), "example.com", 1, &[]).await.err().unwrap()
             };
             assert!(
                 error.to_string().contains("certificate"),
@@ -344,7 +418,7 @@ mod tests {
     #[tokio::test]
     async fn unsupported_transport_fails_without_a_network_fallback() {
         assert_eq!(
-            query("quic://1.1.1.1", "example.com", 1)
+            query("quic://1.1.1.1", "example.com", 1, &[])
                 .await
                 .err()
                 .unwrap()

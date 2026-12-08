@@ -949,26 +949,33 @@ async fn measure_delay(
 }
 
 enum ProbeError {
-    Timeout,
-    Other,
+    Timeout(&'static str),
+    Other(String),
+}
+
+impl std::fmt::Display for ProbeError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Timeout(stage) => write!(formatter, "{stage}: timed out"),
+            Self::Other(message) => formatter.write_str(message),
+        }
+    }
 }
 
 async fn timed<T>(
     timeout: std::time::Duration,
-    stage: &str,
+    stage: &'static str,
     fut: impl std::future::Future<Output = std::io::Result<T>>,
 ) -> Result<T, ProbeError> {
     match tokio::time::timeout(timeout, fut).await {
         Err(_) => {
             probe_diag(&format!("{}: timeout after {:?}", stage, timeout));
-            Err(ProbeError::Timeout)
+            Err(ProbeError::Timeout(stage))
         }
         Ok(Ok(v)) => Ok(v),
         Ok(Err(e)) => {
-            // Previously the IO error was swallowed, leaving only a bare
-            // "unavailable" with no clue which stage failed. Surface it.
             probe_diag(&format!("{}: {}", stage, e));
-            Err(ProbeError::Other)
+            Err(ProbeError::Other(format!("{stage}: {e}")))
         }
     }
 }

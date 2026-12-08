@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import shutil
 import socketserver
+import ssl
 import struct
 import subprocess
 import sys
@@ -87,12 +88,16 @@ def main():
                 expected.append(check)
 
             invoke("initClash", {"home-dir": temporary, "version": 1}, True)
+            invoke("outboundIp", {
+                "proxy-name": "DIRECT", "urls": [f"http://skyward-jni.invalid:{port}/"], "timeout": 2000,
+            }, {"error-contains": "core configuration is not loaded"})
 
-            def setup(name, nameserver):
+            def setup(name, nameserver, bootstrap=None):
                 path = directory / name
                 path.write_text(
                     f"dns:\n  nameserver: [{nameserver}]\n"
-                    "geo-auto-update: false\nrules: ['MATCH,DIRECT']\n"
+                    + (f"  default-nameserver: [{bootstrap}]\n" if bootstrap else "")
+                    + "geo-auto-update: false\nrules: ['MATCH,DIRECT']\n"
                 )
                 invoke("setupConfig", {"path": str(path)}, "")
 
@@ -135,6 +140,28 @@ def main():
             probe(origins[0])
             invoke("watchRoute", False, "snapshot")
 
+            certificate, private_key = directory / "certificate.pem", directory / "private-key.pem"
+            subprocess.run([
+                "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                "-keyout", str(private_key), "-out", str(certificate), "-days", "1",
+                "-subj", "/CN=skyward-jni.invalid",
+            ], check=True, capture_output=True)
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(certificate, private_key)
+            encrypted = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Origin)
+            encrypted.socket = context.wrap_socket(encrypted.socket, server_side=True)
+            servers.append(encrypted)
+            threading.Thread(target=encrypted.serve_forever, daemon=True).start()
+            for scheme in ["https", "tls"]:
+                setup(f"bootstrap-{scheme}.yaml",
+                      f"{scheme}://bootstrap.skyward.invalid:{encrypted.server_port}",
+                      blackhole + ", " + resolvers[0])
+                invoke("outboundIp", {
+                    "proxy-name": "DIRECT", "urls": [f"http://skyward-jni.invalid:{port}/"], "timeout": 2000,
+                }, {"error-contains": "certificate"})
+            commands.append("logs")
+            expected.append("diagnostics")
+
             result = subprocess.run([
                 "java", "-Xcheck:jni", f"-Djava.library.path={library.parent}",
                 "-cp", str(classes), "SystemDnsSmoke",
@@ -153,6 +180,13 @@ def main():
                     epoch = events[0]["data"]["core-epoch"]
                     continue
                 actual = response["result"]
+                if check == "diagnostics":
+                    logs = [event["data"]["Payload"] for envelope in actual
+                            for event in envelope["arguments"] if event["type"] == "log"]
+                    assert any("default-nameserver=" in log and resolvers[0] in log for log in logs), logs
+                    assert any("outboundIp source failed:" in log and "certificate" in log for log in logs), logs
+                    assert any("core configuration is not loaded" in log for log in logs), logs
+                    continue
                 if check == "snapshot":
                     epoch = actual["core-epoch"]
                     continue
@@ -175,10 +209,15 @@ def main():
                             assert geo['city'] == '伦敦', response
                             assert geo['asn'] is None, response
                 elif check is None:
-                    assert actual.get("error") == "probe failed", response
+                    assert "no DNS answer" in actual.get("error", ""), response
+                    assert "dial_named" in actual["error"], response
+                    assert "skyward-jni.invalid" in actual["error"], response
+                elif isinstance(check, dict) and "error-contains" in check:
+                    assert check["error-contains"] in actual.get("error", ""), response
+                    assert actual["body"] == "" and actual["delay"] == -2, response
                 else:
                     assert actual == check, response
-            print("JNI system/system:// DNS: VPN-off probes, startup inheritance, live switch, cache invalidation, explicit DNS, empty list, recovery, reload, silent upstream/AAAA and DNS/reset route notifications passed")
+            print("JNI DNS: VPN-off IP/Geo probes, system/system://, network changes, configured DoH/DoT bootstrap with silent first DNS/AAAA, untrusted certificate rejection and exported failure diagnostics passed")
     finally:
         for server in servers:
             server.shutdown()

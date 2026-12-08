@@ -33,22 +33,29 @@ pub(super) fn handle(call: &MethodCall) -> Vec<u8> {
         let engine = crate::runtime_state::engine().await;
         let answer = match engine.as_ref() {
             Some(engine) => {
+                crate::jni::emit_log_event(&format!(
+                    "[rust-core] outboundIp: proxy={:?}, timeout={}ms, {}",
+                    params.proxy_name, timeout.as_millis(), engine.resolver.diagnostic_summary()
+                ));
                 let env = Arc::new(ProbeEnv::new(engine.clone(), params.proxy_name, timeout));
                 lookup(env, params.urls, timeout).await
             }
-            None => None,
+            None => Err("core configuration is not loaded".into()),
         };
         match answer {
-            Some((url, body, delay)) => json!({
+            Ok((url, body, delay)) => json!({
                 "url": url, "body": body, "delay": delay, "chains": [],
                 "geo": public_ip(&body).and_then(|ip| engine.as_ref().map(|engine| engine.geo.lookup(ip))),
                 "core-epoch": epoch, "picks-version": version,
             }),
-            None => json!({
-                "url": "", "body": "", "delay": -2i64,
-                "chains": [], "error": "probe failed",
-                "core-epoch": epoch, "picks-version": version,
-            }),
+            Err(error) => {
+                crate::jni::emit_log_event(&format!("[rust-core] outboundIp failed: {error}"));
+                json!({
+                    "url": "", "body": "", "delay": -2i64,
+                    "chains": [], "error": error,
+                    "core-epoch": epoch, "picks-version": version,
+                })
+            }
         }
     };
     ok(
@@ -61,24 +68,28 @@ async fn lookup(
     env: Arc<ProbeEnv>,
     urls: Vec<String>,
     timeout: Duration,
-) -> Option<(String, String, i64)> {
+) -> Result<(String, String, i64), String> {
     tokio::time::timeout(timeout, async move {
         let mut urls = urls.into_iter().peekable();
         let mut pending = JoinSet::new();
+        let mut failures = Vec::new();
         let mut stagger = tokio::time::interval_at(tokio::time::Instant::now() + STAGGER, STAGGER);
         stagger.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        start_source(&mut pending, env.clone(), urls.next()?);
+        start_source(&mut pending, env.clone(), urls.next().ok_or("no IP sources configured")?);
         loop {
             tokio::select! {
                 answer = pending.join_next() => {
-                    if let Some(Ok(Some(answer))) = answer {
-                        return Some(answer);
+                    match answer {
+                        Some(Ok(Ok(answer))) => return Ok(answer),
+                        Some(Ok(Err(error))) => failures.push(error),
+                        Some(Err(error)) => failures.push(format!("IP source task failed: {error}")),
+                        None => {}
                     }
                     if let Some(url) = urls.next() {
                         start_source(&mut pending, env.clone(), url);
                     }
                     if pending.is_empty() {
-                        return None;
+                        return Err(format!("all IP sources failed: {}", failures.join("; ")));
                     }
                 }
                 _ = stagger.tick(), if pending.len() < CONCURRENCY && urls.peek().is_some() => {
@@ -90,18 +101,31 @@ async fn lookup(
         }
     })
     .await
-    .ok()
-    .flatten()
+    .unwrap_or_else(|_| Err(format!("IP query deadline reached after {}ms", timeout.as_millis())))
 }
 
 fn start_source(
-    pending: &mut JoinSet<Option<(String, String, i64)>>,
+    pending: &mut JoinSet<Result<(String, String, i64), String>>,
     env: Arc<ProbeEnv>,
     url: String,
 ) {
     pending.spawn(async move {
-        let (status, body, delay) = env.get_response(&url, MAX_BODY).await?;
-        (status == 200 && mentions_public_ip(&body)).then_some((url, body, delay))
+        crate::jni::emit_log_event(&format!("[rust-core] outboundIp source: {url}"));
+        let answer = async {
+            let (status, body, delay) = env.get_response(&url, MAX_BODY).await?;
+            if status != 200 {
+                return Err(format!("HTTP {status}"));
+            }
+            if !mentions_public_ip(&body) {
+                return Err("response contains no public IP address".into());
+            }
+            Ok((url.clone(), body, delay))
+        }.await;
+        answer.map_err(|error: String| {
+            let message = format!("{url}: {error}");
+            crate::jni::emit_log_event(&format!("[rust-core] outboundIp source failed: {message}"));
+            message
+        })
     });
 }
 
@@ -234,6 +258,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_sources_report_the_url_and_response_cause() {
+        let timeout = Duration::from_secs(3);
+        let env = environment(timeout).await;
+        let (invalid, task) = source(response("captcha"), Duration::ZERO).await;
+        let error = lookup(env, vec![invalid.clone()], timeout).await.unwrap_err();
+        assert!(error.contains(&invalid), "{error}");
+        assert!(error.contains("response contains no public IP address"), "{error}");
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_connections_keep_the_source_and_dial_stage_in_the_answer() {
+        let timeout = Duration::from_secs(3);
+        let env = environment(timeout).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        drop(listener);
+        let error = lookup(env, vec![url.clone()], timeout).await.unwrap_err();
+        for cause in [url.as_str(), "dial_named"] {
+            assert!(error.contains(cause), "{error}");
+        }
+    }
+
+    #[tokio::test]
     async fn redirects_and_chunked_bodies_keep_the_original_source_url() {
         let timeout = Duration::from_secs(3);
         let env = environment(timeout).await;
@@ -265,7 +313,7 @@ mod tests {
             lookup(env, vec![slow; 8], Duration::from_millis(50)),
         )
         .await;
-        assert!(result.unwrap().is_none());
+        assert!(result.unwrap().unwrap_err().contains("deadline reached after 50ms"));
         task.abort();
     }
 
@@ -281,7 +329,7 @@ mod tests {
             stream.read_exact(&mut prefix).await.unwrap();
             prefix
         });
-        assert!(lookup(env, vec![url], timeout).await.is_none());
+        assert!(lookup(env, vec![url], timeout).await.is_err());
         let prefix = server.await.unwrap();
         assert_eq!(prefix[0], 0x16);
         assert_eq!(prefix[1], 0x03);
