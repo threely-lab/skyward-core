@@ -105,21 +105,23 @@ def main():
 
             setup("system.yaml", "system")
             probe(origins[0])
+            setup("app-system.yaml", "system://")
+            probe(origins[0])
             commands.append("dns:" + resolvers[1])
             probe(origins[1])
             setup("explicit.yaml", resolvers[0])
             probe(origins[0])
             commands.append("dns:")
             probe(origins[0])
-            setup("empty-system.yaml", "system")
+            setup("empty-system.yaml", "system://")
             probe(None)
             commands.append("dns:" + resolvers[1])
             probe(origins[1])
-            setup("reloaded-system.yaml", "system")
+            setup("reloaded-system.yaml", "system://")
             probe(origins[1])
             setup("silent-first.yaml", blackhole + ", " + resolvers[0])
             probe(origins[0])
-            setup("late-system.yaml", "system")
+            setup("late-system.yaml", "system://")
             commands.append("dns:")
             probe(None)
             invoke("watchRoute", True, "snapshot")
@@ -176,7 +178,7 @@ def main():
                     assert actual.get("error") == "probe failed", response
                 else:
                     assert actual == check, response
-            print("JNI system DNS: VPN-off probes, startup inheritance, live switch, cache invalidation, explicit DNS, empty list, recovery, reload, silent upstream/AAAA and DNS/reset route notifications passed")
+            print("JNI system/system:// DNS: VPN-off probes, startup inheritance, live switch, cache invalidation, explicit DNS, empty list, recovery, reload, silent upstream/AAAA and DNS/reset route notifications passed")
     finally:
         for server in servers:
             server.shutdown()

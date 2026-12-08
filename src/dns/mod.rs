@@ -430,7 +430,7 @@ mod tests {
         });
         let (new, new_task) = dns_server(&[(1, &[192, 0, 2, 2]), (28, &[])]).await;
         let mut config = DnsConfig::default();
-        config.nameserver = vec!["system".into()];
+        config.nameserver = vec!["system://".into()];
         let resolver = Resolver::new(config);
         resolver.set_nameservers(vec![address]);
         let lookup = {
@@ -485,19 +485,28 @@ mod tests {
 
     #[test]
     fn system_dns_is_used_only_when_explicitly_requested() {
-        let mut config = DnsConfig::default();
-        config.nameserver = vec!["system".into()];
-        let resolver = Resolver::new(config);
-        resolver.set_nameservers(vec!["192.0.2.1".into()]);
-        assert_eq!(resolver.upstreams(), vec!["192.0.2.1"]);
-        resolver.set_nameservers(Vec::new());
-        assert!(resolver.upstreams().is_empty());
+        for alias in ["system", "system://"] {
+            for fallback in [false, true] {
+                let mut config = DnsConfig::default();
+                if fallback {
+                    config.fallback = vec![alias.into()];
+                } else {
+                    config.nameserver = vec![alias.into()];
+                }
+                let resolver = Resolver::new(config);
+                resolver.set_nameservers(vec!["192.0.2.1".into()]);
+                assert_eq!(resolver.upstreams(), vec!["192.0.2.1"], "{alias}, fallback={fallback}");
+                resolver.set_nameservers(Vec::new());
+                assert!(resolver.upstreams().is_empty(), "{alias}, fallback={fallback}");
+            }
+        }
     }
 
     #[tokio::test]
     async fn failed_resolution_reports_the_upstream_cause() {
         for (server, cause) in [
             ("system", "system DNS has not been supplied"),
+            ("system://", "system DNS has not been supplied"),
             ("quic://192.0.2.1", "unsupported DNS transport"),
         ] {
             let mut config = DnsConfig::default();
