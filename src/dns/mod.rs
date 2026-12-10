@@ -184,8 +184,13 @@ impl Resolver {
         }
 
         let generation = self.generation.load(Ordering::Relaxed);
-        let servers = self.upstreams();
+        let proxy_dial = crate::net::in_dns_proxy_dial();
         let bootstrap_servers = Arc::new(self.config.read().unwrap().default_nameserver.clone());
+        let servers = if proxy_dial {
+            self.direct_upstreams(&bootstrap_servers)
+        } else {
+            self.upstreams()
+        };
         let mut failure = "no usable DNS upstreams (system DNS has not been supplied)".to_string();
         let mut addrs = Vec::new();
         let mut pending = JoinSet::new();
@@ -197,9 +202,16 @@ impl Resolver {
                 let chain = crate::net::DIAL_CHAIN.try_with(Clone::clone).ok();
                 pending.spawn(async move {
                     let query = upstream::query(&server, &host, qtype, &bootstrap_servers);
-                    let answer = match chain {
-                        Some(chain) => crate::net::DIAL_CHAIN.scope(chain, query).await,
-                        None => query.await,
+                    let query = async move {
+                        match chain {
+                            Some(chain) => crate::net::DIAL_CHAIN.scope(chain, query).await,
+                            None => query.await,
+                        }
+                    };
+                    let answer = if proxy_dial {
+                        crate::net::DNS_PROXY_DIAL.scope((), query).await
+                    } else {
+                        query.await
                     };
                     (qtype, server, answer)
                 });
@@ -322,6 +334,34 @@ impl Resolver {
         }).collect()
     }
 
+    /// Upstreams usable while a DNS-over-proxy dial resolves the proxy's own
+    /// server: every configured upstream that is not itself routed through a
+    /// proxy, else the bootstrap and system servers, else the built-in
+    /// encrypted defaults. Never returns a proxied upstream.
+    fn direct_upstreams(&self, bootstrap: &[String]) -> Vec<String> {
+        let direct: Vec<String> = self
+            .upstreams()
+            .into_iter()
+            .filter(|server| upstream::proxy_name(server).is_none())
+            .collect();
+        if !direct.is_empty() {
+            return direct;
+        }
+        let mut fallback: Vec<String> = bootstrap
+            .iter()
+            .filter(|server| upstream::proxy_name(server).is_none())
+            .cloned()
+            .collect();
+        fallback.extend(self.system_servers.read().unwrap().iter().cloned());
+        if fallback.is_empty() {
+            fallback = vec![
+                "https://223.5.5.5/dns-query".into(),
+                "https://1.1.1.1/dns-query".into(),
+            ];
+        }
+        fallback
+    }
+
     pub(crate) fn diagnostic_summary(&self) -> String {
         let config = self.config.read().unwrap();
         format!(
@@ -392,6 +432,36 @@ mod tests {
             live_task.abort();
             assert_eq!(result.unwrap().unwrap(), vec![expected.parse::<IpAddr>().unwrap()]);
         }
+    }
+
+    #[tokio::test]
+    async fn proxied_dns_dial_resolves_its_server_without_proxied_upstreams() {
+        // Only the proxied upstream is configured: resolving the proxy's own
+        // server inside a DNS-over-proxy dial must fall back to the bootstrap
+        // server instead of dialing the proxy again (which recursed until OOM).
+        let (live, task) = dns_server(&[(1, &[192, 0, 2, 7])]).await;
+        let config: DnsConfig = serde_yaml::from_str(&format!(
+            "nameserver: ['https://8.8.8.8/dns-query#Proxy']\n\
+             default-nameserver: ['{live}']\n"
+        ))
+        .unwrap();
+        let resolver = Resolver::new(config);
+        assert_eq!(resolver.direct_upstreams(&[live.clone()]), vec![live.clone()]);
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            crate::net::DNS_PROXY_DIAL.scope((), resolver.resolve("proxy.skyward.invalid")),
+        )
+        .await;
+        task.abort();
+        assert_eq!(result.unwrap().unwrap(), vec!["192.0.2.7".parse::<IpAddr>().unwrap()]);
+    }
+
+    #[tokio::test]
+    async fn proxied_upstream_refuses_to_recurse_inside_a_proxy_dial() {
+        let result = crate::net::DNS_PROXY_DIAL
+            .scope((), upstream::query("https://8.8.8.8/dns-query#Proxy", "example.invalid", 1, &[]))
+            .await;
+        assert!(result.is_err());
     }
 
     #[tokio::test]

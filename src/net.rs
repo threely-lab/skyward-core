@@ -40,14 +40,27 @@ impl DnsRoute {
 
     pub(crate) async fn connect(&self, addr: SocketAddr) -> io::Result<BoxedStream> {
         let target = TargetAddr::Ip(addr.ip(), addr.port());
-        DIAL_CHAIN
-            .scope(self.chain.clone(), self.outbound.connect(&target))
+        // Mark the dial so the proxy's own server lookup cannot route back
+        // through a proxied DNS upstream (which would dial this proxy again
+        // and recurse until the process runs out of memory).
+        DNS_PROXY_DIAL
+            .scope(
+                (),
+                DIAL_CHAIN.scope(self.chain.clone(), self.outbound.connect(&target)),
+            )
             .await
     }
 }
 
 tokio::task_local! {
     pub static DIAL_CHAIN: DialChain;
+    /// Set while a DNS upstream is being dialed through a named proxy.
+    pub static DNS_PROXY_DIAL: ();
+}
+
+/// Whether the current task is dialing a DNS upstream through a proxy.
+pub fn in_dns_proxy_dial() -> bool {
+    DNS_PROXY_DIAL.try_with(|_| ()).is_ok()
 }
 
 /// Connect a TCP socket to `addr`, protecting it from the VPN first.

@@ -138,6 +138,14 @@ pub(super) async fn query(
 ) -> io::Result<DnsAnswer> {
     let upstream = parse(server)?;
     let route = match proxy_name(server) {
+        // Hard stop for the recursion: a proxied upstream must never be used
+        // to resolve the server of the proxy it is being dialed through.
+        Some(name) if crate::net::in_dns_proxy_dial() => {
+            return Err(invalid(format!(
+                "DNS proxy '{}' cannot resolve its own server through a proxied upstream",
+                name
+            )));
+        }
         Some(name) => {
             let engine = crate::runtime_state::engine()
                 .await
