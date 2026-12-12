@@ -1,13 +1,10 @@
 package hub
 
 import (
-	"github.com/metacubex/mihomo/adapter/inbound"
 	"github.com/metacubex/mihomo/config"
 	"github.com/metacubex/mihomo/hub/executor"
 	"github.com/metacubex/mihomo/hub/route"
-	"github.com/metacubex/mihomo/listener"
 	"github.com/metacubex/mihomo/log"
-	"github.com/metacubex/mihomo/tunnel"
 )
 
 type Option func(*config.Config)
@@ -106,38 +103,4 @@ func Parse(configBytes []byte, options ...Option) (*config.Config, error) {
 
 	ApplyConfig(cfg)
 	return cfg, nil
-}
-
-// StartInbound opens the incoming listeners the configuration names.
-//
-// The app starts them itself, once it has brought its own tunnel up, so
-// applying a configuration leaves them closed. A core run from the command
-// line has no app behind it: without this its mixed-port would be read and
-// then ignored, and a client that was told the port is there would find
-// nothing listening on it.
-//
-// The tunnel is not started here. Its device belongs to the app that opens
-// it, and a configuration that asks for the tunnel from the command line is
-// a thing this fork does not do.
-func StartInbound(cfg *config.Config) {
-	if cfg == nil {
-		return
-	}
-	general := cfg.General
-	listener.PatchInboundListeners(cfg.Listeners, tunnel.Tunnel, true)
-
-	listener.SetAllowLan(general.AllowLan)
-	inbound.SetSkipAuthPrefixes(general.SkipAuthPrefixes)
-	inbound.SetAllowedIPs(general.LanAllowedIPs)
-	inbound.SetDisAllowedIPs(general.LanDisAllowedIPs)
-
-	listener.SetBindAddress(general.BindAddress)
-	listener.ReCreateHTTP(general.Port, tunnel.Tunnel)
-	listener.ReCreateSocks(general.SocksPort, tunnel.Tunnel)
-	listener.ReCreateRedir(general.RedirPort, tunnel.Tunnel)
-	listener.ReCreateTProxy(general.TProxyPort, tunnel.Tunnel)
-	listener.ReCreateMixed(general.MixedPort, tunnel.Tunnel)
-	listener.ReCreateShadowSocks(general.ShadowSocksConfig, tunnel.Tunnel)
-	listener.ReCreateVmess(general.VmessConfig, tunnel.Tunnel)
-	listener.ReCreateTuic(general.TuicServer, tunnel.Tunnel)
 }
