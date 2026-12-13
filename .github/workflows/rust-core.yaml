@@ -129,7 +129,19 @@ jobs:
           path: .app-geo
           sparse-checkout: assets/data
 
-      - name: Check heap retained by the Android Geo databases
+      - name: Fetch a valid GeoSite and pinned domain and IP providers for heap checks
+        run: |
+          mkdir .heap-fixtures
+          cd .heap-fixtures
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/threely-lab/Skyward/e01fb34413cf1544f15260c57d93e00263fe972c/assets/data/GEOSITE.dat -o GEOSITE.dat
+          echo '098b98841c252e4b0c83cfea9fae19a97b018e142070406f019f7343b9784ad5  GEOSITE.dat' | sha256sum -c -
+          rules=https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/113ba83fab9e7ac20a4ea7608764270ec7baa662/geo
+          curl -fsSL --retry 3 "$rules/geosite/cn.mrs" -o domain.mrs
+          curl -fsSL --retry 3 "$rules/geoip/cn.mrs" -o ip.mrs
+          test "$(git hash-object domain.mrs)" = f57532f0fdfbb0aa4fee71c9c18b253c06bc12ef
+          test "$(git hash-object ip.mrs)" = d55faad210e4423fadaae1cfcb0e05392c8fd569
+
+      - name: Check heap retained by Geo databases and rule providers
         run: cargo test --locked --test geo_memory -- --ignored --nocapture
 
       - name: Verify Meta country records and production ASN with VPN off
