@@ -129,6 +129,9 @@ jobs:
           path: .app-geo
           sparse-checkout: assets/data
 
+      - name: Check heap retained by the Android Geo databases
+        run: cargo test --locked --test geo_memory -- --ignored --nocapture
+
       - name: Verify Meta country records and production ASN with VPN off
         run: python scripts/jni_dns_smoke.py target/release/libskyward_core.so --geo-dir .app-geo/assets/data
 
