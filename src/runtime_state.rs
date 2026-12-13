@@ -32,6 +32,10 @@ pub(crate) fn bump_core_epoch() {
     CORE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
+pub(crate) fn try_engine() -> Option<Arc<Engine>> {
+    ENGINE.try_read().ok()?.clone()
+}
+
 pub async fn engine() -> Option<Arc<Engine>> {
     ENGINE.read().await.clone()
 }

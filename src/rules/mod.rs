@@ -42,7 +42,6 @@ pub struct Rule {
     net: Option<IpNet>,
     regex: Option<Regex>,
     port: Option<u16>,
-    provider: Option<String>,
 }
 
 fn wildcard_regex(pattern: &str) -> Option<Regex> {
@@ -59,6 +58,10 @@ fn wildcard_regex(pattern: &str) -> Option<Regex> {
 }
 
 impl Rule {
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.value.capacity() + self.target.capacity() + self.raw.capacity()
+    }
+
     pub fn parse(line: &str) -> Option<Self> {
         let raw = line.trim().to_string();
         if raw.is_empty() || raw.starts_with('#') {
@@ -129,7 +132,6 @@ impl Rule {
             None
         };
 
-        let provider = if kind == RuleKind::RuleSet { Some(value.clone()) } else { None };
         Some(Self {
             kind,
             value,
@@ -139,7 +141,6 @@ impl Rule {
             net,
             regex,
             port,
-            provider,
         })
     }
 
@@ -228,8 +229,8 @@ impl Rule {
                 _ => false,
             },
             RuleKind::DstPort => self.port.map(|p| p == addr.port()).unwrap_or(false),
-            RuleKind::RuleSet => match (providers, geo, &self.provider) {
-                (Some(registry), Some(geo), Some(name)) => registry.matches(name, addr, resolved, geo),
+            RuleKind::RuleSet => match (providers, geo) {
+                (Some(registry), Some(geo)) => registry.matches(&self.value, addr, resolved, geo),
                 _ => false,
             },
         }
@@ -243,9 +244,9 @@ pub struct RuleSet {
 
 impl RuleSet {
     pub fn new(lines: &[String]) -> Self {
-        Self {
-            rules: lines.iter().filter_map(|l| Rule::parse(l)).collect(),
-        }
+        let mut rules: Vec<_> = lines.iter().filter_map(|l| Rule::parse(l)).collect();
+        rules.shrink_to_fit();
+        Self { rules }
     }
 
     pub fn find(

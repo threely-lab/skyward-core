@@ -1,5 +1,7 @@
 //! Shared types and primitives used across the kernel.
 
+pub(crate) mod domains;
+
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};

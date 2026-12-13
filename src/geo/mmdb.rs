@@ -3,10 +3,14 @@ use std::sync::RwLock;
 
 #[derive(Debug, Default)]
 pub struct MmdbDatabase {
-    reader: RwLock<Option<maxminddb::Reader<Vec<u8>>>>,
+    reader: RwLock<Option<(maxminddb::Reader<Vec<u8>>, usize)>>,
 }
 
 impl MmdbDatabase {
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.reader.read().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |(_, bytes)| *bytes)
+    }
+
     pub fn is_loaded(&self) -> bool {
         self.reader
             .read()
@@ -50,10 +54,11 @@ impl MmdbDatabase {
             bytes.reserve_exact(description.len() - 1);
             bytes.splice(offset..=offset, description.iter().copied());
         }
+        let capacity = bytes.capacity();
         let reader = maxminddb::Reader::from_source(bytes).map_err(|e| e.to_string())?;
         reader.verify().map_err(|e| e.to_string())?;
         Ok(Self {
-            reader: RwLock::new(Some(reader)),
+            reader: RwLock::new(Some((reader, capacity))),
         })
     }
 
@@ -71,7 +76,7 @@ impl MmdbDatabase {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .and_then(|reader| {
+            .and_then(|(reader, _)| {
                 reader
                     .lookup(ip)
                     .ok()?

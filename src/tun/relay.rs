@@ -115,7 +115,7 @@ fn endpoint_to_target(endpoint: smoltcp::wire::IpEndpoint) -> TargetAddr {
 /// A byte queue shared between the synchronous poll thread and an async task.
 #[derive(Clone)]
 pub struct ByteQueue {
-    inner: Arc<Mutex<VecDeque<u8>>>,
+    inner: Arc<Mutex<(VecDeque<u8>, super::BufferBytes)>>,
     ready: Arc<Notify>,
     space: Arc<Notify>,
 }
@@ -123,7 +123,7 @@ pub struct ByteQueue {
 impl ByteQueue {
     pub fn new() -> Self {
         Self {
-            inner: Arc::new(Mutex::new(VecDeque::new())),
+            inner: Arc::default(),
             ready: Arc::new(Notify::new()),
             space: Arc::new(Notify::new()),
         }
@@ -132,28 +132,32 @@ impl ByteQueue {
     /// Push bytes. Returns false (dropping the tail) when the queue is at its
     /// cap, so a stalled outbound cannot grow the buffer without bound.
     pub fn push(&self, data: &[u8]) -> bool {
-        let mut queue = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap();
+        let (queue, bytes) = &mut *inner;
         let room = QUEUE_CAPACITY.saturating_sub(queue.len());
         if room == 0 {
             return false;
         }
         let take = room.min(data.len());
         queue.extend(data[..take].iter().copied());
+        bytes.resize(queue.capacity());
         self.ready.notify_one();
         take == data.len()
     }
 
     /// Pop up to `out.len()` bytes. Returns the number popped.
     pub fn pop(&self, out: &mut [u8]) -> usize {
-        let mut queue = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap();
+        let (queue, bytes) = &mut *inner;
         let n = out.len().min(queue.len());
         for slot in out.iter_mut().take(n) {
             *slot = queue.pop_front().unwrap();
         }
         if n > 0 && queue.is_empty() && queue.capacity() > RETAINED_CAPACITY {
             queue.shrink_to(RETAINED_CAPACITY);
+            bytes.resize(queue.capacity());
         }
-        drop(queue);
+        drop(inner);
         if n > 0 {
             self.space.notify_one();
         }
@@ -163,7 +167,7 @@ impl ByteQueue {
     /// Copy up to `out.len()` leading bytes without consuming them. Used for
     /// protocol sniffing (e.g. TLS SNI) on the first uplink payload.
     pub fn peek(&self, out: &mut [u8]) -> usize {
-        let queue = self.inner.lock().unwrap();
+        let queue = &self.inner.lock().unwrap().0;
         let n = out.len().min(queue.len());
         for (slot, byte) in out.iter_mut().take(n).zip(queue.iter()) {
             *slot = *byte;
@@ -172,7 +176,7 @@ impl ByteQueue {
     }
 
     pub fn len(&self) -> usize {
-        self.inner.lock().unwrap().len()
+        self.inner.lock().unwrap().0.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -295,10 +299,10 @@ mod tests {
 
         let mut out = vec![0; QUEUE_CAPACITY];
         assert_eq!(q.pop(&mut out[..1]), 1);
-        assert!(q.inner.lock().unwrap().capacity() >= QUEUE_CAPACITY);
+        assert!(q.inner.lock().unwrap().0.capacity() >= QUEUE_CAPACITY);
         assert_eq!(q.pop(&mut out[1..]), QUEUE_CAPACITY - 1);
         assert_eq!(out, input);
-        assert!(q.inner.lock().unwrap().capacity() <= RETAINED_CAPACITY);
+        assert!(q.inner.lock().unwrap().0.capacity() <= RETAINED_CAPACITY);
         assert!(q.push(&input));
         assert_eq!(q.pop(&mut out), QUEUE_CAPACITY);
         assert_eq!(out, input);

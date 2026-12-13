@@ -37,6 +37,7 @@ fn bundled_geo_memory() {
     assert!(site.matches("google", "www.google.com"));
     let geosite = retained_bytes(site);
     eprintln!("Valid GeoSite retained heap bytes: {geosite}");
+    assert!(geosite < 6 * 1024 * 1024);
 
     for (file, behavior) in [("domain.mrs", Behavior::Domain), ("ip.mrs", Behavior::IpCidr)] {
         let raw = std::fs::read(fixtures.join(file)).unwrap();
@@ -46,5 +47,8 @@ fn bundled_geo_memory() {
         assert!(count > 1000);
         let bytes = retained_bytes(provider);
         eprintln!("{file} entries={count} retained heap bytes={bytes}");
+        let (expected, limit) = if file == "domain.mrs" { (220354, 6 * 1024 * 1024) } else { (3677, 200 * 1024) };
+        assert_eq!(count, expected);
+        assert!(bytes < limit);
     }
 }

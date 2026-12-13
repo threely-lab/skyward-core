@@ -58,6 +58,10 @@ pub struct ProxyProviderRegistry {
 }
 
 impl ProxyProviderRegistry {
+    pub(crate) fn proxy_bytes(&self) -> usize {
+        self.providers.values().map(|p| p.proxies.capacity() * std::mem::size_of::<ProviderProxy>()).sum()
+    }
+
     pub async fn load(config: &Config, data_dir: &Path) -> Self {
         let mut registry = Self::default();
         for (name, def) in &config.proxy_providers {

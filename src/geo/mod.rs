@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::fs;
+use std::mem::{size_of, size_of_val};
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::RwLock;
@@ -13,6 +14,7 @@ pub use mmdb::MmdbDatabase;
 
 use ipnet::IpNet;
 use regex::Regex;
+use crate::common::domains::Domains;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DomainType {
@@ -61,6 +63,13 @@ fn merge_ranges<T: Ord + Copy + Into<u128>>(mut ranges: Vec<(T, T)>) -> Box<[(T,
 }
 
 impl GeoIpDatabase {
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let entries = self.entries.read().unwrap_or_else(|e| e.into_inner());
+        entries.capacity() * size_of::<GeoIpEntry>() + entries.iter().map(|e| {
+            e.code.capacity() + size_of_val(&*e.v4) + size_of_val(&*e.v6)
+        }).sum::<usize>()
+    }
+
     pub fn len(&self) -> usize {
         self.entries.read().unwrap_or_else(|e| e.into_inner()).len()
     }
@@ -89,11 +98,26 @@ impl GeoIpDatabase {
 
 #[derive(Debug, Default)]
 pub struct GeoSiteDatabase {
-    /// (country code, (match type, value))
-    entries: RwLock<Vec<(String, Vec<(DomainType, String)>)>>,
+    entries: RwLock<Vec<GeoSiteEntry>>,
+}
+
+#[derive(Debug)]
+struct GeoSiteEntry {
+    code: String,
+    exact: Domains,
+    suffix: Domains,
+    regex: Box<[String]>,
+    regex_bytes: usize,
 }
 
 impl GeoSiteDatabase {
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let entries = self.entries.read().unwrap_or_else(|e| e.into_inner());
+        entries.capacity() * size_of::<GeoSiteEntry>() + entries.iter().map(|e| {
+            e.code.capacity() + e.exact.heap_bytes() + e.suffix.heap_bytes() + e.regex_bytes
+        }).sum::<usize>()
+    }
+
     pub fn len(&self) -> usize {
         self.entries.read().unwrap_or_else(|e| e.into_inner()).len()
     }
@@ -104,20 +128,12 @@ impl GeoSiteDatabase {
 
     pub fn matches(&self, country: &str, domain: &str) -> bool {
         let domain = domain.to_ascii_lowercase();
-        self.entries.read().unwrap_or_else(|e| e.into_inner()).iter().any(|(code, values)| {
-            if !code.eq_ignore_ascii_case(country) {
-                return false;
-            }
-            values.iter().any(|(kind, value)| match kind {
-                DomainType::Plain | DomainType::Full => domain == value.to_ascii_lowercase(),
-                DomainType::Domain => {
-                    let suffix = value.to_ascii_lowercase();
-                    domain == suffix || domain.ends_with(&format!(".{}", suffix))
-                }
-                DomainType::Regex => Regex::new(value)
-                    .map(|re| re.is_match(&domain))
-                    .unwrap_or(false),
-            })
+        self.entries.read().unwrap_or_else(|e| e.into_inner()).iter().any(|entry| {
+            entry.code.eq_ignore_ascii_case(country) && (
+                entry.exact.contains(&domain) || entry.suffix.contains(&domain)
+                || entry.suffix.matches_subdomain(&domain)
+                || entry.regex.iter().any(|value| Regex::new(value).is_ok_and(|re| re.is_match(&domain)))
+            )
         })
     }
 }
@@ -438,21 +454,41 @@ fn parse_geosite_list(data: &[u8]) -> Result<GeoSiteDatabase, String> {
     Ok(db)
 }
 
-fn parse_geosite(data: &[u8]) -> Result<(String, Vec<(DomainType, String)>), String> {
+fn parse_geosite(data: &[u8]) -> Result<GeoSiteEntry, String> {
     let mut r = Reader::new(data);
     let mut country = String::new();
-    let mut domains = Vec::new();
+    let mut exact = Vec::new();
+    let mut suffix = Vec::new();
+    let mut regex = Vec::new();
     while let Some((number, field)) = next_field(&mut r)? {
         match (number, field) {
             (1, Field::Bytes(bytes)) => {
                 country = String::from_utf8_lossy(bytes).into_owned();
             }
-            (2, Field::Bytes(bytes)) => domains.push(parse_domain(bytes)?),
+            (2, Field::Bytes(bytes)) => {
+                let (kind, mut value) = parse_domain(bytes)?;
+                if kind != DomainType::Regex {
+                    value.make_ascii_lowercase();
+                }
+                match kind {
+                    DomainType::Plain | DomainType::Full => exact.push(value),
+                    DomainType::Domain => suffix.push(value),
+                    DomainType::Regex => regex.push(value),
+                }
+            }
             _ => {}
         }
     }
-    if country.is_empty() || domains.is_empty() { return Err("empty GeoSite entry".into()); }
-    Ok((country, domains))
+    if country.is_empty() || (exact.is_empty() && suffix.is_empty() && regex.is_empty()) {
+        return Err("empty GeoSite entry".into());
+    }
+    Ok(GeoSiteEntry {
+        code: country,
+        exact: Domains::new(exact),
+        suffix: Domains::new(suffix),
+        regex_bytes: size_of_val(regex.as_slice()) + regex.iter().map(String::capacity).sum::<usize>(),
+        regex: regex.into_boxed_slice(),
+    })
 }
 
 fn parse_domain(data: &[u8]) -> Result<(DomainType, String), String> {

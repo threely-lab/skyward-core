@@ -16,11 +16,19 @@ const MAX_ENTRIES: usize = 60_000; // leave headroom below the full range
 
 #[derive(Default)]
 struct FakeIpPool {
+    name_bytes: usize,
     next: u32,
     by_ip: HashMap<Ipv4Addr, String>,
     by_name: HashMap<String, Ipv4Addr>,
     /// Allocation order for LRU-ish reuse when the pool fills up.
     order: std::collections::VecDeque<Ipv4Addr>,
+}
+
+pub(crate) fn heap_bytes() -> usize {
+    let Some(pool) = POOL.get() else { return 0 };
+    let pool = pool.lock().unwrap();
+    pool.name_bytes + (pool.by_ip.capacity() + pool.by_name.capacity()) * std::mem::size_of::<(Ipv4Addr, String)>()
+        + pool.order.capacity() * std::mem::size_of::<Ipv4Addr>()
 }
 
 fn pool() -> &'static Mutex<FakeIpPool> {
@@ -72,11 +80,13 @@ pub fn fake_ip_for(host: &str) -> Ipv4Addr {
                 .pop_front()
                 .unwrap_or_else(|| Ipv4Addr::from(BASE + 4));
             if let Some(old_host) = pool.by_ip.remove(&oldest) {
+                pool.name_bytes -= old_host.len() * 2;
                 pool.by_name.remove(&old_host);
             }
             oldest
         }
     };
+    pool.name_bytes += host.len() * 2;
     pool.by_ip.insert(addr, host.clone());
     pool.by_name.insert(host, addr);
     pool.order.push_back(addr);
@@ -84,6 +94,7 @@ pub fn fake_ip_for(host: &str) -> Ipv4Addr {
     while pool.by_ip.len() > MAX_ENTRIES {
         if let Some(oldest) = pool.order.pop_front() {
             if let Some(old_host) = pool.by_ip.remove(&oldest) {
+                pool.name_bytes -= old_host.len() * 2;
                 pool.by_name.remove(&old_host);
             }
         } else {

@@ -488,6 +488,24 @@ fn handle_memory_stats(call: &MethodCall) -> Vec<u8> {
     // Report the Rust core's own footprint, the way Go reports runtime.MemStats.
     // The App carves this out of the process RSS and shows the remainder as the
     // app, so claiming the whole process here inverted the two numbers.
+    let engine = crate::runtime_state::try_engine();
+    let mut modules = std::collections::BTreeMap::from([
+        ("tun", crate::tun::buffer_bytes()),
+        ("fakeIp", crate::fake_ip::heap_bytes()),
+        ("dns", crate::dns::shared_cache_bytes()),
+    ]);
+    if let Some(e) = &engine {
+        modules.extend([
+            ("geoIp", e.geo.geoip.heap_bytes()),
+            ("geoSite", e.geo.geosite.heap_bytes()),
+            ("mmdb", e.geo.mmdb.heap_bytes()),
+            ("asn", e.geo.asn.heap_bytes()),
+            ("rules", e.rule_bytes),
+            ("ruleProviders", e.providers.heap_bytes()),
+            ("proxies", e.proxy_bytes),
+            ("dns", modules["dns"] + e.resolver.cache_bytes()),
+        ]);
+    }
     let heap_inuse = crate::alloc::allocated_bytes();
     // Thread stacks (tokio workers, the TUN relay, the JNI thread) and the
     // allocator/runtime bookkeeping are not part of the counted heap.
@@ -499,6 +517,7 @@ fn handle_memory_stats(call: &MethodCall) -> Vec<u8> {
     let result = json!({
         "rss": rss,
         "heapInuse": heap_inuse,
+        "heapModules": modules,
         "heapIdle": heap_idle,
         "stackInuse": stack_inuse,
         "runtimeOther": runtime_other,
@@ -506,10 +525,6 @@ fn handle_memory_stats(call: &MethodCall) -> Vec<u8> {
         "gcPercent": 0i32,
         "deviceTotal": device_total,
     });
-    crate::jni::emit_log_event(&format!(
-        "[rust-core] memory rss={} core_heap={} returning={}",
-        rss, heap_inuse, result
-    ));
     ok(&call.id, result)
 }
 
@@ -2321,6 +2336,9 @@ mod tests {
         assert!(r["result"].get("rss").is_some());
         assert!(r["result"].get("heapInuse").is_some());
         assert!(r["result"].get("deviceTotal").is_some());
+        for key in ["dns", "fakeIp", "tun"] {
+            assert!(r["result"]["heapModules"][key].is_u64());
+        }
     }
 
     #[test]

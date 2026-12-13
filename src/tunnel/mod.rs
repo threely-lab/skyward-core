@@ -97,6 +97,8 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for CountingWriter<W> {
 }
 
 pub struct Engine {
+    pub(crate) rule_bytes: usize,
+    pub(crate) proxy_bytes: usize,
     pub config: Config,
     pub rules: RuleSet,
     pub resolver: Resolver,
@@ -198,7 +200,18 @@ impl Engine {
         let providers = ProviderRegistry::load(&config, data_dir).await;
         log(format!("engine: rule providers done ({:?})", t0.elapsed()));
         let connections = Arc::new(ConnectionTracker::new());
+        let strings = |v: &Vec<String>| v.capacity() * std::mem::size_of::<String>()
+            + v.iter().map(String::capacity).sum::<usize>();
+        let rule_bytes = strings(&config.rules) + rules.rules.capacity() * std::mem::size_of::<crate::rules::Rule>()
+            + rules.rules.iter().map(crate::rules::Rule::heap_bytes).sum::<usize>();
+        let proxy_bytes = config.proxies.capacity() * std::mem::size_of::<crate::config::ProxyDef>()
+            + config.proxy_groups.capacity() * std::mem::size_of::<crate::config::ProxyGroupDef>()
+            + config.proxy_groups.iter().map(|g| strings(&g.proxies)).sum::<usize>()
+            + outbounds.groups.values().map(|g| strings(&g.members)).sum::<usize>()
+            + proxy_providers.proxy_bytes();
         Self {
+            rule_bytes,
+            proxy_bytes,
             config,
             rules,
             resolver,

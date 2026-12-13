@@ -196,6 +196,7 @@ impl<T: Read + Write + Send + 'static> UdpManager<T> {
                 key.src, key.src_port, target.address()
             ));
             let mut buf = vec![0u8; 65536];
+            let _bytes = super::BufferBytes::new(buf.capacity());
             loop {
                 let step = tokio::time::timeout(IDLE_TIMEOUT, async {
                     tokio::select! {

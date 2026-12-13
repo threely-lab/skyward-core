@@ -65,6 +65,7 @@ enum State {
 /// unacknowledged data, and without it a single packet dropped by the
 /// device-side stack stalls the flow forever.
 struct Unacked {
+    _bytes: super::BufferBytes,
     seq: u32,
     data: Vec<u8>,
     sent_at: std::time::Instant,
@@ -447,6 +448,7 @@ impl<T: Read + Write + Send + 'static> TcpManager<T> {
                 if let Some(flow) = self.flows.get_mut(&key) {
                     flow.local_next = flow.local_next.wrapping_add(n as u32);
                     flow.unacked.push_back(Unacked {
+                        _bytes: super::BufferBytes::new(n),
                         seq,
                         data: buf[..n].to_vec(),
                         sent_at: std::time::Instant::now(),
@@ -567,6 +569,7 @@ impl<T: Read + Write + Send + 'static> TcpManager<T> {
             // client that sends nothing is not delayed.
             let mut target = target;
             let mut buf = vec![0u8; 16 * 1024];
+            let _bytes = super::BufferBytes::new(buf.capacity());
             if let TargetAddr::Ip(_, _) = &target {
                 let deadline = tokio::time::Instant::now()
                     + std::time::Duration::from_millis(250);

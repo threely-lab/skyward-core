@@ -14,6 +14,7 @@ use std::time::Duration;
 use ipnet::IpNet;
 use crate::fetch::fetch_url_timeout;
 use crate::common::TargetAddr;
+use crate::common::domains::Domains;
 use crate::config::{Config, RuleProviderDef};
 use crate::geo::GeoData;
 use crate::rules::mrs::parse_mrs;
@@ -60,7 +61,7 @@ pub enum Entry {
     Domain { value: String, mode: DomainMode },
     Cidr(IpNet),
     IpRange(IpAddr, IpAddr),
-    Classical(Rule),
+    Classical(Box<Rule>),
 }
 
 /// Parse one domain-behavior line into an entry, with mihomo's prefix
@@ -104,7 +105,12 @@ fn ip_in_range(ip: IpAddr, from: IpAddr, to: IpAddr) -> bool {
 pub struct RuleProvider {
     pub name: String,
     behavior: Behavior,
-    entries: Vec<Entry>,
+    entries: Box<[Entry]>,
+    exact: Domains,
+    suffix: Domains,
+    sub_only: Domains,
+    count: usize,
+    heap_bytes: usize,
 }
 
 impl RuleProvider {
@@ -128,39 +134,64 @@ impl RuleProvider {
                     // Provider entries have no adapter; add a synthetic one so
                     // the ordinary rule parser can be reused.
                     match Rule::parse(&format!("{},__provider__", line)) {
-                        Some(rule) => Entry::Classical(rule),
+                        Some(mut rule) => {
+                            rule.raw = String::new();
+                            rule.target = String::new();
+                            Entry::Classical(Box::new(rule))
+                        }
                         None => continue,
                     }
                 }
             };
             entries.push(entry);
         }
-        Self { name, behavior, entries }
+        Self::from_entries(name, behavior, entries)
     }
 
     pub fn from_entries(name: String, behavior: Behavior, entries: Vec<Entry>) -> Self {
-        Self { name, behavior, entries }
+        let count = entries.len();
+        let mut exact = Vec::new();
+        let mut suffix = Vec::new();
+        let mut sub_only = Vec::new();
+        let mut heap_bytes = name.capacity();
+        let entries: Box<[_]> = entries.into_iter().filter_map(|entry| {
+            match entry {
+                Entry::Domain { value, mode } => {
+                    match mode {
+                        DomainMode::Exact => exact.push(value),
+                        DomainMode::Suffix => suffix.push(value),
+                        DomainMode::SubOnly => sub_only.push(value),
+                    }
+                    return None;
+                }
+                Entry::Classical(ref rule) => heap_bytes += std::mem::size_of::<Rule>() + rule.heap_bytes(),
+                _ => {}
+            }
+            Some(entry)
+        }).collect();
+        let exact = Domains::new(exact);
+        let suffix = Domains::new(suffix);
+        let sub_only = Domains::new(sub_only);
+        heap_bytes += std::mem::size_of_val(&*entries) + exact.heap_bytes() + suffix.heap_bytes() + sub_only.heap_bytes();
+        Self { name, behavior, entries, exact, suffix, sub_only, count, heap_bytes }
     }
 
     pub fn matches(&self, addr: &TargetAddr, resolved: Option<IpAddr>, geo: &GeoData) -> bool {
+        if self.count != self.entries.len() {
+            if let TargetAddr::Domain(host, _) = addr {
+                let host = host.to_ascii_lowercase();
+                if self.exact.contains(&host) || self.suffix.contains(&host)
+                    || self.suffix.matches_subdomain(&host) || self.sub_only.matches_subdomain(&host) {
+                    return true;
+                }
+            }
+        }
         let ip = resolved.or_else(|| match addr {
             TargetAddr::Ip(ip, _) => Some(*ip),
             _ => None,
         });
         self.entries.iter().any(|entry| match entry {
-            Entry::Domain { value, mode } => match addr {
-                TargetAddr::Domain(host, _) => {
-                    let host = host.to_ascii_lowercase();
-                    match mode {
-                        DomainMode::Exact => host == *value,
-                        DomainMode::Suffix => {
-                            host == *value || host.ends_with(&format!(".{}", value))
-                        }
-                        DomainMode::SubOnly => host.ends_with(&format!(".{}", value)),
-                    }
-                }
-                _ => false,
-            },
+            Entry::Domain { .. } => unreachable!(),
             Entry::Cidr(net) => ip.map(|ip| net.contains(&ip)).unwrap_or(false),
             Entry::IpRange(from, to) => ip.map(|ip| ip_in_range(ip, *from, *to)).unwrap_or(false),
             Entry::Classical(rule) => {
@@ -188,7 +219,7 @@ impl RuleProvider {
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.count
     }
 }
 
@@ -207,6 +238,10 @@ impl Drop for ProviderRegistry {
 }
 
 impl ProviderRegistry {
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.providers.read().unwrap().values().map(|p| p.heap_bytes).sum()
+    }
+
     pub fn stop_refresh(&self) {
         for task in self.refresh_tasks.lock().unwrap().drain(..) {
             task.abort();

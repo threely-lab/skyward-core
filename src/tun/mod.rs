@@ -24,6 +24,37 @@ pub mod sniff;
 pub mod stack;
 pub mod tcp;
 pub mod udp;
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static BUFFER_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn buffer_bytes() -> usize {
+    BUFFER_BYTES.load(Ordering::Relaxed)
+}
+
+#[derive(Default)]
+struct BufferBytes(usize);
+
+impl BufferBytes {
+    fn new(bytes: usize) -> Self {
+        BUFFER_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        Self(bytes)
+    }
+
+    fn resize(&mut self, bytes: usize) {
+        if bytes != self.0 {
+            BUFFER_BYTES.fetch_add(bytes.wrapping_sub(self.0), Ordering::Relaxed);
+            self.0 = bytes;
+        }
+    }
+}
+
+impl Drop for BufferBytes {
+    fn drop(&mut self) {
+        BUFFER_BYTES.fetch_sub(self.0, Ordering::Relaxed);
+    }
+}
 #[cfg(any(windows, test))]
 mod windows_config;
 #[cfg(windows)]

@@ -99,9 +99,30 @@ struct Entry {
     addrs: Vec<IpAddr>,
 }
 
+#[derive(Debug, Default)]
+struct AnswerCache {
+    entries: HashMap<String, Entry>,
+    next_sweep: Option<Instant>,
+}
+
+impl AnswerCache {
+    fn sweep(&mut self, now: Instant) {
+        if self.next_sweep.is_some_and(|deadline| now < deadline) { return; }
+        self.next_sweep = Some(now + Duration::from_secs(30));
+        self.entries.retain(|_, answer| answer.expires > now);
+        if self.entries.capacity() > self.entries.len().max(64) * 4 {
+            self.entries.shrink_to_fit();
+        }
+    }
+}
+
+pub(crate) fn shared_cache_bytes() -> usize {
+    SHARED.get().map_or(0, Resolver::cache_bytes)
+}
+
 #[derive(Debug, Clone)]
 pub struct Resolver {
-    cache: Arc<Mutex<HashMap<String, Entry>>>,
+    cache: Arc<Mutex<AnswerCache>>,
     generation: Arc<AtomicU64>,
     ttl: Duration,
     // Behind a lock so updateDns can replace the nameservers on the live
@@ -113,7 +134,7 @@ pub struct Resolver {
 impl Resolver {
     pub fn new(config: DnsConfig) -> Self {
         Self {
-            cache: Arc::new(Mutex::new(HashMap::new())),
+            cache: Arc::default(),
             generation: Arc::new(AtomicU64::new(0)),
             ttl: Duration::from_secs(60),
             config: Arc::new(RwLock::new(config)),
@@ -127,7 +148,13 @@ impl Resolver {
     pub fn clear_cache(&self) {
         let mut cache = self.cache.lock().unwrap();
         self.generation.fetch_add(1, Ordering::Relaxed);
-        cache.clear();
+        *cache = AnswerCache::default();
+    }
+
+    pub(crate) fn cache_bytes(&self) -> usize {
+        let cache = self.cache.lock().unwrap();
+        cache.entries.capacity() * std::mem::size_of::<(String, Entry)>()
+            + cache.entries.iter().map(|(key, e)| key.capacity() + e.addrs.capacity() * std::mem::size_of::<IpAddr>()).sum::<usize>()
     }
 
     /// Update the device's `system` upstream without replacing profile DNS.
@@ -262,7 +289,8 @@ impl Resolver {
         addrs.sort_by_key(IpAddr::is_ipv6);
         let mut cache = self.cache.lock().unwrap();
         if generation == self.generation.load(Ordering::Relaxed) {
-            cache.insert(
+            cache.sweep(Instant::now());
+            cache.entries.insert(
                 host.to_string(),
                 Entry {
                     expires: Instant::now() + self.ttl,
@@ -333,7 +361,7 @@ impl Resolver {
 
     fn cached(&self, host: &str) -> Option<Vec<IpAddr>> {
         let cache = self.cache.lock().unwrap();
-        match cache.get(host) {
+        match cache.entries.get(host) {
             Some(entry) if entry.expires > Instant::now() => Some(entry.addrs.clone()),
             _ => None,
         }
@@ -344,6 +372,22 @@ impl Resolver {
 mod tests {
     use super::*;
     use tokio::net::UdpSocket;
+
+    #[test]
+    fn sweep_reclaims_expired_answers_and_keeps_live_ones() {
+        let now = Instant::now();
+        let mut cache = AnswerCache::default();
+        for i in 0..1000 {
+            cache.entries.insert(i.to_string(), Entry { expires: now, addrs: vec![] });
+        }
+        cache.entries.insert("live".into(), Entry { expires: now + Duration::from_secs(1), addrs: vec![] });
+        cache.sweep(now);
+        assert_eq!(cache.entries.len(), 1);
+        assert!(cache.entries.contains_key("live"));
+        assert!(cache.entries.capacity() < 64);
+        cache.sweep(now + Duration::from_secs(31));
+        assert!(cache.entries.is_empty());
+    }
 
     fn dns_response(query: &[u8], bytes: &[u8]) -> Vec<u8> {
         let mut response = query.to_vec();
