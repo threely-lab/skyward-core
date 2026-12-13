@@ -14,8 +14,8 @@ impl MmdbDatabase {
             .is_some()
     }
 
-    pub(super) fn decode(bytes: &[u8], asn: bool) -> Result<Self, String> {
-        let reader = maxminddb::Reader::from_source(bytes).map_err(|e| e.to_string())?;
+    pub(super) fn decode(mut bytes: Vec<u8>, asn: bool) -> Result<Self, String> {
+        let reader = maxminddb::Reader::from_source(bytes.as_slice()).map_err(|e| e.to_string())?;
         let kind = reader.metadata().database_type.to_ascii_lowercase();
         if reader.metadata().node_count == 0
             || if asn {
@@ -29,7 +29,6 @@ impl MmdbDatabase {
                 reader.metadata().database_type
             ));
         }
-        let mut source = bytes.to_vec();
         if kind.starts_with("meta-") && reader.metadata().description.is_empty() {
             // Meta omits descriptive metadata. Fill only that field in memory so
             // verify() still checks the complete tree, pointers and data section.
@@ -47,9 +46,11 @@ impl MmdbDatabase {
                 + start
                 + empty.len()
                 - 1;
-            source.splice(offset..=offset, b"\xe1\x42en\x44Meta".iter().copied());
+            let description = b"\xe1\x42en\x44Meta";
+            bytes.reserve_exact(description.len() - 1);
+            bytes.splice(offset..=offset, description.iter().copied());
         }
-        let reader = maxminddb::Reader::from_source(source).map_err(|e| e.to_string())?;
+        let reader = maxminddb::Reader::from_source(bytes).map_err(|e| e.to_string())?;
         reader.verify().map_err(|e| e.to_string())?;
         Ok(Self {
             reader: RwLock::new(Some(reader)),
@@ -123,13 +124,13 @@ mod tests {
             ),
         ] {
             let database = meta(record);
-            let reader = MmdbDatabase::decode(&database, false).unwrap();
+            let reader = MmdbDatabase::decode(database.clone(), false).unwrap();
             assert_eq!(reader.lookup("8.8.8.8".parse().unwrap()), expected);
-            assert!(MmdbDatabase::decode(&database, true).is_err());
+            assert!(MmdbDatabase::decode(database, true).is_err());
         }
-        assert!(MmdbDatabase::decode(&meta(&[0xff]), false).is_err());
+        assert!(MmdbDatabase::decode(meta(&[0xff]), false).is_err());
         let mut invalid_pointer = meta(b"\x42cn");
         invalid_pointer[5] = 255;
-        assert!(MmdbDatabase::decode(&invalid_pointer, false).is_err());
+        assert!(MmdbDatabase::decode(invalid_pointer, false).is_err());
     }
 }

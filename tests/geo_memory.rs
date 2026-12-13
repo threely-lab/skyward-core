@@ -15,6 +15,7 @@ fn bundled_geo_memory() {
     let geo = GeoData::load(Path::new(".app-geo/assets/data"));
     assert_eq!(geo.geoip.len(), 260);
     assert!(geo.mmdb.is_loaded() && geo.asn.is_loaded());
+    eprintln!("Bundled GeoSite categories loaded: {}", geo.geosite.len());
     for address in ["8.8.8.8", "2001:4860:4860::8888"] {
         let ip = address.parse().unwrap();
         assert!(geo.geoip.contains("us", ip));
@@ -25,4 +26,6 @@ fn bundled_geo_memory() {
     let mmdb = retained_bytes(geo.mmdb);
     let asn = retained_bytes(geo.asn);
     eprintln!("Retained heap bytes: GEOIP.dat={geoip} GEOIP.metadb={mmdb} ASN.mmdb={asn}");
+    assert!(geoip < 11 * 1024 * 1024, "GeoIP retained {geoip} bytes");
+    assert!(mmdb < 10 * 1024 * 1024, "Meta retained {mmdb} bytes");
 }

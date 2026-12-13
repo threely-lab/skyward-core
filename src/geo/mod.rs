@@ -1,5 +1,6 @@
 //! Protobuf routing databases and MMDB country, location and ASN lookups.
 
+use std::borrow::Cow;
 use std::fs;
 use std::net::IpAddr;
 use std::path::Path;
@@ -23,8 +24,40 @@ pub enum DomainType {
 
 #[derive(Debug, Default)]
 pub struct GeoIpDatabase {
-    /// (country code, CIDRs)
-    entries: RwLock<Vec<(String, Vec<(IpAddr, u8)>)>>,
+    entries: RwLock<Vec<GeoIpEntry>>,
+}
+
+#[derive(Debug)]
+struct GeoIpEntry {
+    code: String,
+    v4: Box<[(u32, u32)]>,
+    v6: Box<[(u128, u128)]>,
+}
+
+impl GeoIpEntry {
+    fn contains(&self, ip: IpAddr) -> bool {
+        fn in_ranges<T: Ord + Copy>(ranges: &[(T, T)], ip: T) -> bool {
+            let index = ranges.partition_point(|&(_, end)| end < ip);
+            ranges.get(index).is_some_and(|&(start, _)| start <= ip)
+        }
+
+        match ip {
+            IpAddr::V4(addr) => in_ranges(&self.v4, u32::from(addr)),
+            IpAddr::V6(addr) => in_ranges(&self.v6, u128::from(addr)),
+        }
+    }
+}
+
+fn merge_ranges<T: Ord + Copy + Into<u128>>(mut ranges: Vec<(T, T)>) -> Box<[(T, T)]> {
+    ranges.sort_unstable();
+    ranges.dedup_by(|next, prev| {
+        if next.0.into() > prev.1.into().saturating_add(1) {
+            return false;
+        }
+        prev.1 = prev.1.max(next.1);
+        true
+    });
+    ranges.into_boxed_slice()
 }
 
 impl GeoIpDatabase {
@@ -40,25 +73,17 @@ impl GeoIpDatabase {
     /// (the RCX exit vote; Go reads the same verdict from mmdb).
     pub fn lookup(&self, ip: IpAddr) -> Option<String> {
         let entries = self.entries.read().unwrap_or_else(|e| e.into_inner());
-        for (code, cidrs) in entries.iter() {
-            for (base, prefix) in cidrs {
-                let network = IpNet::new(*base, *prefix);
-                if network.map(|n| n.contains(&ip)).unwrap_or(false) {
-                    return Some(code.to_uppercase());
-                }
-            }
-        }
-        None
+        entries
+            .iter()
+            .find(|entry| entry.contains(ip))
+            .map(|entry| entry.code.to_uppercase())
     }
 
     pub fn contains(&self, country: &str, ip: IpAddr) -> bool {
-        self.entries.read().unwrap_or_else(|e| e.into_inner()).iter().any(|(code, cidrs)| {
-            code.eq_ignore_ascii_case(country)
-                && cidrs.iter().any(|(base, prefix)| {
-                    let network = IpNet::new(*base, *prefix);
-                    network.map(|n| n.contains(&ip)).unwrap_or(false)
-                })
-        })
+        let entries = self.entries.read().unwrap_or_else(|e| e.into_inner());
+        entries
+            .iter()
+            .any(|entry| entry.code.eq_ignore_ascii_case(country) && entry.contains(ip))
     }
 }
 
@@ -143,13 +168,13 @@ impl Resource {
         match self { Self::GeoIp => !geo.geoip.is_empty(), Self::GeoSite => !geo.geosite.is_empty(), Self::Mmdb => geo.mmdb.is_loaded(), Self::Asn => geo.asn.is_loaded() }
     }
 
-    fn decode(self, bytes: &[u8]) -> Result<GeoData, String> {
+    fn decode(self, bytes: Cow<'_, [u8]>) -> Result<GeoData, String> {
         let mut geo = GeoData::default();
         match self {
-            Self::GeoIp => geo.geoip = parse_geoip_list(bytes)?,
-            Self::GeoSite => geo.geosite = parse_geosite_list(bytes)?,
-            Self::Mmdb => geo.mmdb = MmdbDatabase::decode(bytes, false)?,
-            Self::Asn => geo.asn = MmdbDatabase::decode(bytes, true)?,
+            Self::GeoIp => geo.geoip = parse_geoip_list(&bytes)?,
+            Self::GeoSite => geo.geosite = parse_geosite_list(&bytes)?,
+            Self::Mmdb => geo.mmdb = MmdbDatabase::decode(bytes.into_owned(), false)?,
+            Self::Asn => geo.asn = MmdbDatabase::decode(bytes.into_owned(), true)?,
         }
         if !self.loaded(&geo) { return Err(format!("empty {} database", self.name())); }
         Ok(geo)
@@ -157,7 +182,7 @@ impl Resource {
 
     fn install(self, dir: &Path, bytes: &[u8], geo: &GeoData) -> Result<(), String> {
         use std::io::Write;
-        let decoded = self.decode(bytes)?;
+        let decoded = self.decode(Cow::Borrowed(bytes))?;
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let path = self.path(dir);
         let temporary = dir.join(format!(".{}.{}.download", self.file(), rand::random::<u64>()));
@@ -197,7 +222,7 @@ impl GeoData {
             for dir in dirs {
                 for name in [resource.file(), resource.legacy_file()] {
                     if let Ok(bytes) = fs::read(dir.join(&name)) {
-                        match resource.decode(&bytes) {
+                        match resource.decode(Cow::Owned(bytes)) {
                             Ok(geo) => {
                                 tracing::info!("loaded {} from {}", name, dir.display());
                                 return Some(geo);
@@ -347,24 +372,32 @@ fn parse_geoip_list(data: &[u8]) -> Result<GeoIpDatabase, String> {
     Ok(db)
 }
 
-fn parse_geoip(data: &[u8]) -> Result<(String, Vec<(IpAddr, u8)>), String> {
+fn parse_geoip(data: &[u8]) -> Result<GeoIpEntry, String> {
     let mut r = Reader::new(data);
-    let mut country = String::new();
-    let mut cidrs = Vec::new();
+    let mut code = String::new();
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
     while let Some((number, field)) = next_field(&mut r)? {
         match (number, field) {
-            (1, Field::Bytes(bytes)) => {
-                country = String::from_utf8_lossy(bytes).into_owned();
-            }
-            (2, Field::Bytes(bytes)) => cidrs.push(parse_cidr(bytes)?),
+            (1, Field::Bytes(bytes)) => code = String::from_utf8_lossy(bytes).into_owned(),
+            (2, Field::Bytes(bytes)) => match parse_cidr(bytes)? {
+                IpNet::V4(net) => v4.push((u32::from(net.network()), u32::from(net.broadcast()))),
+                IpNet::V6(net) => v6.push((u128::from(net.network()), u128::from(net.broadcast()))),
+            },
             _ => {}
         }
     }
-    if country.is_empty() || cidrs.is_empty() { return Err("empty GeoIP entry".into()); }
-    Ok((country, cidrs))
+    if code.is_empty() || (v4.is_empty() && v6.is_empty()) {
+        return Err("empty GeoIP entry".into());
+    }
+    Ok(GeoIpEntry {
+        code,
+        v4: merge_ranges(v4),
+        v6: merge_ranges(v6),
+    })
 }
 
-fn parse_cidr(data: &[u8]) -> Result<(IpAddr, u8), String> {
+fn parse_cidr(data: &[u8]) -> Result<IpNet, String> {
     let mut r = Reader::new(data);
     let mut ip_bytes: &[u8] = &[];
     let mut prefix = 0u64;
@@ -389,8 +422,7 @@ fn parse_cidr(data: &[u8]) -> Result<(IpAddr, u8), String> {
         _ => return Err(format!("invalid IP length {}", ip_bytes.len())),
     };
     let prefix = u8::try_from(prefix).map_err(|_| "invalid CIDR prefix")?;
-    IpNet::new(ip, prefix).map_err(|_| "invalid CIDR prefix")?;
-    Ok((ip, prefix))
+    IpNet::new(ip, prefix).map_err(|_| "invalid CIDR prefix".into())
 }
 
 fn parse_geosite_list(data: &[u8]) -> Result<GeoSiteDatabase, String> {
@@ -593,8 +625,8 @@ mod tests {
         let mut fixed = Vec::new();
         for _ in 0..20_000 { fixed.extend_from_slice(&[0x15, 0, 0, 0, 0]); }
         assert!(parse_geoip_list(&fixed).unwrap().is_empty());
-        for prefix in [33, 256, u64::MAX] {
-            let mut cidr = field_bytes(1, &[1, 2, 3, 0]);
+        for (length, prefix) in [(3, 24), (4, 33), (16, 129), (4, 256), (16, u64::MAX)] {
+            let mut cidr = field_bytes(1, &[0; 16][..length]);
             cidr.extend_from_slice(&field_varint(2, prefix));
             assert!(parse_cidr(&cidr).is_err());
         }
@@ -628,21 +660,62 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    #[test]
-    fn decodes_geoip_list() {
-        // CIDR { ip: 1.2.3.0, prefix: 24 }
-        let mut cidr = field_bytes(1, &[1, 2, 3, 0]);
-        cidr.extend_from_slice(&field_varint(2, 24));
-        // GeoIP { country_code: "test", cidr: [...] }
-        let mut geoip = field_bytes(1, b"test");
-        geoip.extend_from_slice(&field_bytes(2, &cidr));
-        // GeoIPList { entry: [...] }
-        let list = field_bytes(1, &geoip);
+    fn geoip_bytes(code: &str, nets: &[IpNet]) -> Vec<u8> {
+        let mut entry = field_bytes(1, code.as_bytes());
+        for net in nets {
+            let mut cidr = match net.addr() {
+                IpAddr::V4(ip) => field_bytes(1, &ip.octets()),
+                IpAddr::V6(ip) => field_bytes(1, &ip.octets()),
+            };
+            cidr.extend(field_varint(2, net.prefix_len().into()));
+            entry.extend(field_bytes(2, &cidr));
+        }
+        field_bytes(1, &entry)
+    }
 
+    #[test]
+    fn geoip_ranges_preserve_cidr_membership_and_first_match_order() {
+        let nets: Vec<IpNet> = [
+            "192.0.2.128/26", "192.0.2.5/25", "192.0.2.64/28", "192.0.2.193/32",
+            "2001:db8::4/126", "2001:db8::1/126", "2001:db8::2/128",
+            "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128", "ffff::/16",
+        ].iter().map(|s| s.parse().unwrap()).collect();
+        let mut list = geoip_bytes("first", &nets);
+        list.extend(geoip_bytes("other", &["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()]));
         let db = parse_geoip_list(&list).unwrap();
-        assert!(db.contains("test", "1.2.3.4".parse().unwrap()));
-        assert!(!db.contains("test", "1.2.4.4".parse().unwrap()));
-        assert!(!db.contains("other", "1.2.3.4".parse().unwrap()));
+        let ips = (0..=255u8).flat_map(|i| [
+            IpAddr::from([192, 0, 2, i]),
+            IpAddr::from([0x2001, 0xdb8, 0, 0, 0, 0, 0, u16::from(i)]),
+        ]);
+        let boundaries = [
+            "0.0.0.0", "255.255.255.255", "::", "::ffff:192.0.2.1",
+            "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+        ];
+        for ip in ips.chain(boundaries.map(|s| s.parse::<IpAddr>().unwrap())) {
+            let matches = nets.iter().any(|net| net.contains(&ip));
+            assert_eq!(db.contains("FiRsT", ip), matches, "{ip}");
+            assert!(db.contains("other", ip), "{ip}");
+            assert_eq!(db.lookup(ip).as_deref(), Some(if matches { "FIRST" } else { "OTHER" }), "{ip}");
+        }
+    }
+
+    #[test]
+    fn geoip_hot_update_replaces_ranges_only_after_validation() {
+        let dir = std::env::temp_dir().join(format!("skyward-geoip-{}", rand::random::<u64>()));
+        let geo = GeoData::default();
+        let old = geoip_bytes("test", &["1.2.3.0/24".parse().unwrap()]);
+        let new = geoip_bytes("test", &["2001:db8::/32".parse().unwrap()]);
+        let v4 = "1.2.3.4".parse().unwrap();
+        let v6 = "2001:db8::1".parse().unwrap();
+        Resource::GeoIp.install(&dir, &old, &geo).unwrap();
+        assert!(Resource::GeoIp.install(&dir, &new[..new.len() - 1], &geo).is_err());
+        assert_eq!(fs::read(dir.join("geoip.dat")).unwrap(), old);
+        assert!(geo.geoip.contains("test", v4));
+        Resource::GeoIp.install(&dir, &new, &geo).unwrap();
+        assert_eq!(geo.geoip.lookup(v4), None);
+        assert!(geo.geoip.contains("test", v6));
+        assert!(GeoData::load(&dir).geoip.contains("test", v6));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
