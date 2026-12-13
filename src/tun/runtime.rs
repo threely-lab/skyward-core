@@ -15,7 +15,7 @@ use tokio::sync::Notify;
 
 use super::tcp::TcpManager;
 use super::udp::UdpManager;
-use super::{TunConfig, TunDevice};
+use super::{TunConfig, TunDevice, TunEngine};
 use crate::tunnel::Engine;
 
 /// Drive the TUN device until `cancel` is notified.
@@ -30,6 +30,7 @@ pub async fn run<T>(
     T: Read + Write + Send + 'static,
 {
     let io = Arc::new(Mutex::new(device.io));
+    let engine = TunEngine::for_device(engine).await;
     let mut tcp = TcpManager::new(engine.clone(), io.clone());
     let mut udp = UdpManager::new(engine, io.clone());
     tcp.set_mtu(config.options.mtu);

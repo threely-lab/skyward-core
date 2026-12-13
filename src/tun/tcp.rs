@@ -18,8 +18,8 @@ use tokio::sync::Notify;
 
 use crate::adapter::BoxedStream;
 use crate::common::TargetAddr;
-use crate::tunnel::Engine;
 use crate::tun::relay::ByteQueue;
+use crate::tun::TunEngine;
 
 const FIN: u8 = 0x01;
 const SYN: u8 = 0x02;
@@ -103,7 +103,7 @@ struct Flow {
 
 pub struct TcpManager<T> {
     flows: HashMap<FlowKey, Flow>,
-    engine: Arc<Engine>,
+    engine: TunEngine,
     io: Arc<Mutex<T>>,
     tasks: Mutex<tokio::task::JoinSet<()>>,
     /// Largest payload one IPv4 packet written back to the TUN may carry: the
@@ -114,10 +114,10 @@ pub struct TcpManager<T> {
 }
 
 impl<T: Read + Write + Send + 'static> TcpManager<T> {
-    pub fn new(engine: Arc<Engine>, io: Arc<Mutex<T>>) -> Self {
+    pub fn new(engine: impl Into<TunEngine>, io: Arc<Mutex<T>>) -> Self {
         Self {
             flows: HashMap::new(),
-            engine,
+            engine: engine.into(),
             io,
             tasks: Mutex::new(tokio::task::JoinSet::new()),
             mtu_payload: 1460,
@@ -522,7 +522,7 @@ impl<T: Read + Write + Send + 'static> TcpManager<T> {
         let remote_eof = flow.remote_eof.clone();
         let relay_failed = flow.relay_failed.clone();
         let package = flow.package.clone();
-        let fallback_engine = self.engine.clone();
+        let engine = self.engine.clone();
         let io = self.io.clone();
         // If the destination is a fake-ip we handed out in DNS, recover the
         // original hostname so rules match by domain and proxies receive the
@@ -554,14 +554,11 @@ impl<T: Read + Write + Send + 'static> TcpManager<T> {
         let mut tasks = self.tasks.lock().unwrap();
         while tasks.try_join_next().is_some() {}
         tasks.spawn(async move {
-            // Use the engine that is current NOW, not the one the TUN started
-            // with: setupConfig swaps the engine when the profile changes,
-            // and the App does not restart the TUN for that. Capturing the
-            // start engine would route new flows through the previous
-            // profile's nodes indefinitely.
-            let engine = crate::runtime_state::engine()
-                .await
-                .unwrap_or(fallback_engine);
+            let Some(engine) = engine.current().await else {
+                relay_failed.store(true, Ordering::Relaxed);
+                done.store(true, Ordering::Relaxed);
+                return;
+            };
             // The destination is a literal IP (the app resolved via DoH or a
             // cached answer, so there is no fake-ip mapping). Recover the real
             // hostname from the first uplink bytes -- TLS ClientHello SNI or
@@ -1149,6 +1146,7 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use crate::common::TrafficStats;
+    use crate::tunnel::Engine;
 
     fn v4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
         IpAddr::V4(Ipv4Addr::new(a, b, c, d))

@@ -6,6 +6,7 @@
 //! adapters) is built on top in subsequent slices.
 
 use std::io::{self, Read, Write};
+use std::sync::Arc;
 
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -13,6 +14,9 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use serde::Deserialize;
 use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::time::Instant;
+
+use crate::common::SharedTraffic;
+use crate::tunnel::Engine;
 
 pub mod relay;
 pub mod runtime;
@@ -24,6 +28,33 @@ pub mod udp;
 mod windows_config;
 #[cfg(windows)]
 pub mod windows;
+
+#[derive(Clone)]
+pub struct TunEngine {
+    traffic: SharedTraffic,
+    fallback: Option<Arc<Engine>>,
+}
+
+impl From<Arc<Engine>> for TunEngine {
+    fn from(engine: Arc<Engine>) -> Self {
+        Self { traffic: engine.traffic.clone(), fallback: Some(engine) }
+    }
+}
+
+impl TunEngine {
+    async fn for_device(engine: Arc<Engine>) -> Self {
+        // Only a standalone TUN needs a snapshot. The app swaps profiles without restarting the device.
+        if crate::runtime_state::engine().await.is_some() {
+            Self { traffic: engine.traffic.clone(), fallback: None }
+        } else {
+            engine.into()
+        }
+    }
+
+    async fn current(self) -> Option<Arc<Engine>> {
+        crate::runtime_state::engine().await.or(self.fallback)
+    }
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct TunOptions {

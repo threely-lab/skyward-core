@@ -21,7 +21,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 use crate::common::TargetAddr;
-use crate::tunnel::Engine;
+use crate::tun::TunEngine;
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -35,16 +35,16 @@ struct SessionKey {
 }
 
 pub struct UdpManager<T> {
-    engine: Arc<Engine>,
+    engine: TunEngine,
     io: Arc<Mutex<T>>,
     sessions: Arc<Mutex<HashMap<SessionKey, mpsc::Sender<Vec<u8>>>>>,
     tasks: Mutex<tokio::task::JoinSet<()>>,
 }
 
 impl<T: Read + Write + Send + 'static> UdpManager<T> {
-    pub fn new(engine: Arc<Engine>, io: Arc<Mutex<T>>) -> Self {
+    pub fn new(engine: impl Into<TunEngine>, io: Arc<Mutex<T>>) -> Self {
         UdpManager {
-            engine, io, sessions: Arc::new(Mutex::new(HashMap::new())),
+            engine: engine.into(), io, sessions: Arc::new(Mutex::new(HashMap::new())),
             tasks: Mutex::new(tokio::task::JoinSet::new()),
         }
     }
@@ -114,13 +114,17 @@ impl<T: Read + Write + Send + 'static> UdpManager<T> {
     }
 
     fn spawn_session(&self, key: SessionKey, mut rx: mpsc::Receiver<Vec<u8>>, first_payload: Vec<u8>, package: Option<String>) {
-        let fallback_engine = self.engine.clone();
+        let engine = self.engine.clone();
         let io = self.io.clone();
         let sessions = self.sessions.clone();
         let mut tasks = self.tasks.lock().unwrap();
         while tasks.try_join_next().is_some() {}
         tasks.spawn(async move {
-            let engine = crate::runtime_state::engine().await.unwrap_or(fallback_engine);
+            let Some(engine) = engine.current().await else {
+                refuse(&io, &key, first_payload.len());
+                sessions.lock().unwrap().remove(&key);
+                return;
+            };
             // Fake IPs only exist for IPv4; real v6 destinations are dialed
             // as-is, with no domain to recover from the packet.
             let target = match key.dst {
@@ -370,6 +374,7 @@ fn checksum_udp(src: Ipv4Addr, dst: Ipv4Addr, udp: &[u8]) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tunnel::Engine;
 
     #[test]
     fn udp_reply_checksums_verify() {
