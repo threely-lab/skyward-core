@@ -20,6 +20,7 @@ use crate::common::TargetAddr;
 use crate::tunnel::Engine;
 
 const QUEUE_CAPACITY: usize = 256 * 1024;
+const RETAINED_CAPACITY: usize = 32 * 1024;
 
 /// Tracks the outbound relay session attached to each smoltcp TCP socket.
 pub struct SessionManager {
@@ -148,6 +149,9 @@ impl ByteQueue {
         let n = out.len().min(queue.len());
         for slot in out.iter_mut().take(n) {
             *slot = queue.pop_front().unwrap();
+        }
+        if n > 0 && queue.is_empty() && queue.capacity() > RETAINED_CAPACITY {
+            queue.shrink_to(RETAINED_CAPACITY);
         }
         drop(queue);
         if n > 0 {
@@ -281,6 +285,23 @@ mod tests {
         let mut out2 = [0u8; 4];
         assert_eq!(q.pop(&mut out2), 2);
         assert_eq!(&out2[..2], b"ef");
+    }
+
+    #[test]
+    fn byte_queue_releases_burst_capacity_after_drain() {
+        let q = ByteQueue::new();
+        let input = vec![42; QUEUE_CAPACITY];
+        assert!(q.push(&input));
+
+        let mut out = vec![0; QUEUE_CAPACITY];
+        assert_eq!(q.pop(&mut out[..1]), 1);
+        assert!(q.inner.lock().unwrap().capacity() >= QUEUE_CAPACITY);
+        assert_eq!(q.pop(&mut out[1..]), QUEUE_CAPACITY - 1);
+        assert_eq!(out, input);
+        assert!(q.inner.lock().unwrap().capacity() <= RETAINED_CAPACITY);
+        assert!(q.push(&input));
+        assert_eq!(q.pop(&mut out), QUEUE_CAPACITY);
+        assert_eq!(out, input);
     }
 
     #[test]
