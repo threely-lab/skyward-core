@@ -1,6 +1,5 @@
 #![cfg(unix)]
 
-use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,6 +7,7 @@ use std::time::Duration;
 use skyward_core::config::Config;
 use skyward_core::runtime_state;
 use skyward_core::tun::{runtime, udp, TunConfig, TunDevice};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::sync::{oneshot, Notify};
 use tokio::time::timeout;
@@ -17,8 +17,10 @@ async fn running_tun_releases_old_geo_and_routes_new_sessions_after_reload() {
     let config = Config::from_str("rules: ['MATCH,REJECT']").unwrap();
     let engine = runtime_state::apply_config(config, "old.yaml".into(), ".".into()).await;
     let old_geo = Arc::downgrade(&engine.geo);
-    let (device, mut peer) = UnixStream::pair().unwrap();
+    let (device, peer) = UnixStream::pair().unwrap();
     device.set_nonblocking(true).unwrap();
+    peer.set_nonblocking(true).unwrap();
+    let mut peer = tokio::net::UnixStream::from_std(peer).unwrap();
     let cancel = Arc::new(Notify::new());
     let (ready, started) = oneshot::channel();
     let task = tokio::spawn(runtime::run(
@@ -39,11 +41,24 @@ async fn running_tun_releases_old_geo_and_routes_new_sessions_after_reload() {
     let packet = udp::build_udp_reply(
         "192.0.2.1".parse().unwrap(), 40123, dst.ip(), dst.port(), b"new profile",
     );
-    peer.write_all(&packet).unwrap();
+    peer.write_all(&packet).await.unwrap();
     let mut buf = [0; 32];
-    let n = timeout(Duration::from_secs(3), sink.recv(&mut buf)).await.unwrap().unwrap();
+    let (n, addr) = timeout(Duration::from_secs(3), sink.recv_from(&mut buf)).await.unwrap().unwrap();
     assert_eq!(&buf[..n], b"new profile");
-    assert_eq!(active.close_connections().await, 1);
+    let geo = Arc::downgrade(&active.geo);
+    let tracker = active.connections.clone();
+    drop(active);
+    let config = Config::from_str("rules: ['MATCH,REJECT']").unwrap();
+    runtime_state::apply_config(config, "next.yaml".into(), ".".into()).await;
+    assert!(geo.upgrade().is_none(), "established UDP session pinned the old profile");
+    peer.write_all(&packet).await.unwrap();
+    let (n, same_addr) = timeout(Duration::from_secs(3), sink.recv_from(&mut buf)).await.unwrap().unwrap();
+    assert_eq!(same_addr, addr);
+    assert_eq!(&buf[..n], b"new profile");
+    sink.send_to(b"pong", addr).await.unwrap();
+    timeout(Duration::from_secs(3), peer.read_exact(&mut buf)).await.unwrap().unwrap();
+    assert_eq!(&buf[28..], b"pong");
+    assert_eq!(tracker.close_all().await, 1);
     cancel.notify_one();
     task.await.unwrap();
 }

@@ -444,16 +444,25 @@ impl Engine {
     /// Drive a single inbound connection to completion. `prefix` carries bytes
     /// already consumed from the inbound during handshakes (e.g. an HTTP head).
     pub async fn handle(&self, target: TargetAddr, inbound: TcpStream, prefix: &[u8]) -> io::Result<()> {
+        Self::handle_inbound(self, target, inbound, prefix).await
+    }
+
+    pub(crate) async fn handle_inbound(
+        engine: impl std::ops::Deref<Target = Self>,
+        target: TargetAddr,
+        inbound: TcpStream,
+        prefix: &[u8],
+    ) -> io::Result<()> {
         // The peer address is the only source IP the kernel ever sees:
         // sticky-session picks hash it, and the tracker records it.
         let peer = inbound.peer_addr().ok();
         let src_ip = peer.as_ref().map(|a| a.ip().to_string());
-        let rule_target = self.decide(&target).await;
-        let (final_name, picks) = self
+        let rule_target = engine.decide(&target).await;
+        let (final_name, picks) = engine
             .outbounds
             .resolve_detailed(&rule_target, Some(&target), src_ip.as_deref(), false, true)
             .await;
-        if self.is_reject(&final_name) {
+        if engine.is_reject(&final_name) {
             // The dial below fails at once and this tracker entry dies
             // within milliseconds, far below the history sampler's 1 s
             // tick, so record the rejection synchronously or the App's
@@ -475,15 +484,15 @@ impl Engine {
         );
 
         let source = peer.map(|addr| (addr.ip().to_string(), addr.port()));
-        let (connection, up_counter, down_counter) = self.connections
+        let (connection, up_counter, down_counter) = engine.connections
             .add(&target, &rule_target, "", vec![final_name.clone(), rule_target.clone()], Network::Tcp, source, None)
             .await;
 
-        let relay = async {
-                match self.outbounds.connect_named(&final_name, &target).await {
+        let relay = async move {
+                match engine.outbounds.connect_named(&final_name, &target).await {
                     Err(e) => {
                         crate::mobile::rcx_strategy_rt::note_picks(
-                            &self.outbounds,
+                            &engine.outbounds,
                             &picks,
                             true,
                             false,
@@ -499,19 +508,21 @@ impl Engine {
                     }
                     Ok(mut remote) => {
                         crate::mobile::rcx_strategy_rt::note_picks(
-                            &self.outbounds,
+                            &engine.outbounds,
                             &picks,
                             false,
                             false,
                             crate::mobile::rcx_strategy_rt::now_ms(),
                         );
+                        let traffic = engine.traffic.clone();
+                        drop(engine);
                         if !prefix.is_empty() {
                             remote.write_all(prefix).await?;
                         }
                         let (mut rin, mut win) = tokio::io::split(inbound);
                         let (mut rout, mut wout) = tokio::io::split(remote);
-                        let mut up = CountingWriter::new(&mut wout, up_counter, self.traffic.clone(), true);
-                        let mut down = CountingWriter::new(&mut win, down_counter, self.traffic.clone(), false);
+                        let mut up = CountingWriter::new(&mut wout, up_counter, traffic.clone(), true);
+                        let mut down = CountingWriter::new(&mut win, down_counter, traffic, false);
                         let result = tokio::select! {
                             r = tokio::io::copy(&mut rin, &mut up) => r.map(|_| ()),
                             r = tokio::io::copy(&mut rout, &mut down) => r.map(|_| ()),

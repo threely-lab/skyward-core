@@ -29,7 +29,13 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::common::TargetAddr;
+use crate::tunnel::Engine;
 use crate::AppState;
+
+// An accepted stream can outlive the listener and its profile snapshot.
+async fn connection_engine(state: Arc<AppState>) -> Arc<Engine> {
+    crate::live_engine(&state).await
+}
 
 pub async fn bind(addr: &str) -> io::Result<TcpListener> {
     let normalized = if let Some(rest) = addr.strip_prefix(':') {
@@ -114,7 +120,7 @@ async fn handle_socks(mut stream: TcpStream, state: Arc<AppState>) -> io::Result
     }
     let mut methods = vec![0u8; head[1] as usize];
     stream.read_exact(&mut methods).await?;
-    let engine = crate::live_engine(&state).await;
+    let engine = connection_engine(state).await;
     let credentials = &engine.config.authentication;
     let method = if credentials.is_empty() { 0x00 } else { 0x02 };
     if !methods.contains(&method) {
@@ -179,7 +185,7 @@ async fn handle_socks(mut stream: TcpStream, state: Arc<AppState>) -> io::Result
     // Success reply with an unspecified bound address (mihomo does the same).
     stream.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await?;
 
-    engine.handle(target, stream, &[]).await
+    Engine::handle_inbound(engine, target, stream, &[]).await
 }
 
 async fn read_port(stream: &mut TcpStream) -> io::Result<u16> {
@@ -206,7 +212,7 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
     }
 
     let text = String::from_utf8_lossy(&head);
-    let engine = crate::live_engine(&state).await;
+    let engine = connection_engine(state).await;
     if !http_authorized(&text, &engine.config.authentication) {
         stream.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"Skyward\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "HTTP proxy authentication failed"));
@@ -236,7 +242,7 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
         rewrite_request_line(&head, uri)
     };
 
-    engine.handle(target, stream, &forward).await
+    Engine::handle_inbound(engine, target, stream, &forward).await
 }
 
 fn credentials_match(credentials: &[String], username: &[u8], password: &[u8]) -> bool {

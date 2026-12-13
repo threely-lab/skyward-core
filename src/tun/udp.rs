@@ -180,6 +180,7 @@ impl<T: Read + Write + Send + 'static> UdpManager<T> {
                     package,
                 )
                 .await;
+            drop(engine);
             let relay = async {
             if let Err(e) = conn.send(&first_payload).await {
                 crate::tun::runtime::diag_udp(format!(
@@ -189,6 +190,7 @@ impl<T: Read + Write + Send + 'static> UdpManager<T> {
                 return;
             }
             up_counter.fetch_add(first_payload.len() as u64, Ordering::Relaxed);
+            drop(first_payload);
             crate::tun::runtime::diag_udp(format!(
                 "udp session {}:{} -> {} open",
                 key.src, key.src_port, target.address()

@@ -566,8 +566,8 @@ impl<T: Read + Write + Send + 'static> TcpManager<T> {
             // to DIRECT. mihomo/concord do the same. Wait only briefly so a
             // client that sends nothing is not delayed.
             let mut target = target;
+            let mut buf = vec![0u8; 16 * 1024];
             if let TargetAddr::Ip(_, _) = &target {
-                let mut peek = [0u8; 16 * 1024];
                 let deadline = tokio::time::Instant::now()
                     + std::time::Duration::from_millis(250);
                 // A TLS ClientHello often arrives in several TCP segments. Keep
@@ -575,8 +575,8 @@ impl<T: Read + Write + Send + 'static> TcpManager<T> {
                 // the brief budget expires -- one sniff on the first fragment
                 // would fail and permanently route by IP (the X/GitHub bug).
                 loop {
-                    let n = to_net.peek(&mut peek);
-                    if crate::tun::sniff::sniff_host(&peek[..n]).is_some() {
+                    let n = to_net.peek(&mut buf);
+                    if crate::tun::sniff::sniff_host(&buf[..n]).is_some() {
                         break;
                     }
                     let now = tokio::time::Instant::now();
@@ -590,8 +590,8 @@ impl<T: Read + Write + Send + 'static> TcpManager<T> {
                         break;
                     }
                 }
-                let n = to_net.peek(&mut peek);
-                if let Some(host) = crate::tun::sniff::sniff_host(&peek[..n]) {
+                let n = to_net.peek(&mut buf);
+                if let Some(host) = crate::tun::sniff::sniff_host(&buf[..n]) {
                     let port = target.port();
                     diag(format!("flow sniffed host {} for {}", host, addr));
                     target = TargetAddr::Domain(host, port);
@@ -636,9 +636,6 @@ impl<T: Read + Write + Send + 'static> TcpManager<T> {
                     return;
                 }
                 _ = engine.close_signal.notified() => {
-                    // The engine was swapped (profile switch): exit, and let
-                    // the manager reset the flow so the app reconnects under
-                    // the new engine instead of ACKing into a dead queue.
                     relay_failed.store(true, Ordering::Relaxed);
                     done.store(true, Ordering::Relaxed);
                     return;
@@ -702,7 +699,8 @@ impl<T: Read + Write + Send + 'static> TcpManager<T> {
                     package,
                 )
                 .await;
-            let mut read_buf = vec![0u8; 16 * 1024];
+            let close_signal = engine.close_signal.clone();
+            drop(engine);
             let started = std::time::Instant::now();
             let mut end_reason = "cancelled";
             let mut end_error = String::new();
@@ -718,10 +716,9 @@ impl<T: Read + Write + Send + 'static> TcpManager<T> {
                     let _ = stream.shutdown().await;
                     write_shutdown = true;
                 }
-                let mut write_buf = vec![0u8; 16 * 1024];
-                let n = to_net.pop(&mut write_buf);
+                let n = to_net.pop(&mut buf);
                 if n > 0 {
-                    if stream.write_all(&write_buf[..n]).await.is_err() {
+                    if stream.write_all(&buf[..n]).await.is_err() {
                         end_reason = "write_err";
                         relay_failed.store(true, Ordering::Relaxed);
                         break 'relay;
@@ -734,17 +731,17 @@ impl<T: Read + Write + Send + 'static> TcpManager<T> {
                 // would otherwise pile bytes into from_net without bound.
                 // Bound each read to actual free space: ByteQueue::push drops
                 // any excess, and the queue can never grow past its cap.
-                let read_capacity = from_net.remaining_capacity().min(read_buf.len());
+                let read_capacity = from_net.remaining_capacity().min(buf.len());
                 tokio::select! {
                     _ = cancel.notified() => { end_reason = "cancel"; break 'relay; }
-                    _ = engine.close_signal.notified() => {
+                    _ = close_signal.notified() => {
                         end_reason = "engine_close";
                         relay_failed.store(true, Ordering::Relaxed);
                         break 'relay;
                     }
                     _ = to_net.notified() => {}
                     _ = from_net.space_available(), if read_capacity == 0 => {}
-                    result = stream.read(&mut read_buf[..read_capacity]), if read_capacity > 0 => match result {
+                    result = stream.read(&mut buf[..read_capacity]), if read_capacity > 0 => match result {
                         Ok(0) => {
                             end_reason = "remote_eof";
                             if down_counter.load(Ordering::Relaxed) == 0 {
@@ -765,7 +762,7 @@ impl<T: Read + Write + Send + 'static> TcpManager<T> {
                         }
                         Ok(n) => {
                             down_counter.fetch_add(n as u64, Ordering::Relaxed);
-                            from_net.push(&read_buf[..n]);
+                            from_net.push(&buf[..n]);
                         }
                     }
                 }
@@ -1277,6 +1274,44 @@ mod tests {
         let out = io.lock().unwrap().out.clone();
         let reply = parse_tcp(&out, 20).expect("reset packet");
         assert_eq!(reply.flags & RST, RST);
+    }
+
+    #[tokio::test]
+    async fn established_tcp_releases_geo_and_keeps_relaying_after_reload() {
+        use crate::runtime_state;
+        let _guard = runtime_state::TEST_LOCK.lock().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let config = Config::from_str("rules: ['MATCH,DIRECT']").unwrap();
+            let engine = runtime_state::apply_config(config.clone(), "old.yaml".into(), ".".into()).await;
+            let geo = Arc::downgrade(&engine.geo);
+            let io = Arc::new(Mutex::new(TestIo { out: Vec::new() }));
+            let mut tcp = TcpManager::new(TunEngine::for_device(engine).await, io.clone());
+            let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = server.local_addr().unwrap().port();
+            let packet = |seq, ack, flags, payload: &[u8]| {
+                client_packet(v4(192, 0, 2, 1), v4(127, 0, 0, 1), 40000, port, seq, ack, flags, payload)
+            };
+            tcp.handle_packet(&packet(100, 0, SYN, &[]));
+            let ack = parse_tcp(&io.lock().unwrap().out, 20).unwrap().seq.wrapping_add(1);
+            tcp.handle_packet(&packet(101, ack, ACK | PSH, b"a"));
+            let (mut remote, _) = server.accept().await.unwrap();
+            assert_eq!(remote.read_u8().await.unwrap(), b'a');
+
+            runtime_state::apply_config(config, "new.yaml".into(), ".".into()).await;
+            while geo.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+            tcp.handle_packet(&packet(102, ack, ACK | PSH, b"b"));
+            assert_eq!(remote.read_u8().await.unwrap(), b'b');
+            io.lock().unwrap().out.clear();
+            remote.write_u8(b'c').await.unwrap();
+            tcp.flows.values().next().unwrap().from_net.notified().await;
+            tcp.pump();
+            let out = io.lock().unwrap().out.clone();
+            assert_eq!(parse_tcp(&out, 20).unwrap().payload(&out, 20), b"c");
+            tcp.shutdown().await;
+            assert_eq!(remote.read(&mut [0]).await.unwrap(), 0);
+        }).await.expect("TCP flow retained the old profile or stopped relaying");
     }
 
     #[tokio::test]

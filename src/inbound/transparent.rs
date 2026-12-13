@@ -129,11 +129,8 @@ pub async fn serve_redir(listener: TcpListener, state: Arc<AppState>) {
                 tokio::spawn(async move {
                     match original_dst(&stream) {
                         Ok(target) => {
-                            // Serve with the live engine, not the snapshot
-                            // this listener was opened with: after a config
-                            // switch the snapshot is the old engine.
-                            let engine = crate::live_engine(&state).await;
-                            if let Err(e) = engine.handle(target, stream, &[]).await {
+                            let engine = super::connection_engine(state).await;
+                            if let Err(e) = super::Engine::handle_inbound(engine, target, stream, &[]).await {
                                 tracing::debug!(%peer, "redir connection ended: {}", e);
                             }
                         }
@@ -164,10 +161,8 @@ pub async fn serve_tproxy(listener: TcpListener, state: Arc<AppState>) {
                             return;
                         }
                     };
-                    // Serve with the live engine, not the snapshot this
-                    // listener was opened with (see serve_redir).
-                    let engine = crate::live_engine(&state).await;
-                    if let Err(e) = engine.handle(target, stream, &[]).await {
+                    let engine = super::connection_engine(state).await;
+                    if let Err(e) = super::Engine::handle_inbound(engine, target, stream, &[]).await {
                         tracing::debug!(%peer, "tproxy connection ended: {}", e);
                     }
                 });
