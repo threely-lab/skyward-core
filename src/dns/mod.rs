@@ -216,14 +216,29 @@ impl Resolver {
         let mut failure = "no usable DNS upstreams (system DNS has not been supplied)".to_string();
         let mut addrs = Vec::new();
         let mut pending = JoinSet::new();
+        // Resolving a proxy server hostname is DNS bootstrap work. DNS
+        // upstreams may themselves be configured through that same proxy;
+        // reusing the dial chain here would recursively resolve the proxy
+        // server through the DNS upstream routed through that proxy.
+        let allow_proxy_route = initiator != "proxy";
         for qtype in [1u16, 28u16] {
             for server in &servers {
                 let server = server.clone();
                 let host = host.to_string();
                 let bootstrap_servers = bootstrap_servers.clone();
-                let chain = crate::net::DIAL_CHAIN.try_with(Clone::clone).ok();
+                let chain = if allow_proxy_route {
+                    crate::net::DIAL_CHAIN.try_with(Clone::clone).ok()
+                } else {
+                    None
+                };
                 pending.spawn(async move {
-                    let query = upstream::query(&server, &host, qtype, &bootstrap_servers);
+                    let query = upstream::query(
+                        &server,
+                        &host,
+                        qtype,
+                        &bootstrap_servers,
+                        allow_proxy_route,
+                    );
                     let answer = match chain {
                         Some(chain) => crate::net::DIAL_CHAIN.scope(chain, query).await,
                         None => query.await,

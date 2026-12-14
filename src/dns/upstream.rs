@@ -130,14 +130,19 @@ pub(super) fn proxy_name(server: &str) -> Option<String> {
     split_fragment(server).ok().and_then(|(_, proxy)| proxy)
 }
 
+fn routed_proxy_name(server: &str, allow_proxy_route: bool) -> Option<String> {
+    allow_proxy_route.then(|| proxy_name(server)).flatten()
+}
+
 pub(super) async fn query(
     server: &str,
     name: &str,
     qtype: u16,
     bootstrap_servers: &[String],
+    allow_proxy_route: bool,
 ) -> io::Result<DnsAnswer> {
     let upstream = parse(server)?;
-    let route = match proxy_name(server) {
+    let route = match routed_proxy_name(server, allow_proxy_route) {
         Some(name) => {
             let engine = crate::runtime_state::engine()
                 .await
@@ -363,7 +368,7 @@ mod tests {
             let (size, peer) = udp.recv_from(&mut buffer).await.unwrap();
             udp.send_to(&response(&buffer[..size]), peer).await.unwrap();
         });
-        let answer = query(&format!("udp://{addr}"), "example.com", 1, &[])
+        let answer = query(&format!("udp://{addr}"), "example.com", 1, &[], true)
             .await
             .unwrap();
         assert_eq!(answer.addrs, vec!["192.0.2.1".parse::<IpAddr>().unwrap()]);
@@ -380,7 +385,7 @@ mod tests {
             stream.write_u16(answer.len() as u16).await.unwrap();
             stream.write_all(&answer).await.unwrap();
         });
-        let answer = query(&format!("tcp://{addr}"), "example.com", 1, &[])
+        let answer = query(&format!("tcp://{addr}"), "example.com", 1, &[], true)
             .await
             .unwrap();
         assert_eq!(answer.addrs, vec!["192.0.2.1".parse::<IpAddr>().unwrap()]);
@@ -451,7 +456,16 @@ mod tests {
             let error = if scheme == "download" {
                 crate::fetch::fetch_url(&format!("https://{addr}/")).await.err().unwrap()
             } else {
-                query(&format!("{scheme}://{addr}/"), "example.com", 1, &[]).await.err().unwrap()
+                query(
+                    &format!("{scheme}://{addr}/"),
+                    "example.com",
+                    1,
+                    &[],
+                    true,
+                )
+                .await
+                .err()
+                .unwrap()
             };
             assert!(
                 error.to_string().contains("certificate"),
@@ -486,6 +500,14 @@ mod tests {
             Some("默认代理".into())
         );
         assert_eq!(
+            routed_proxy_name("https://8.8.8.8/dns-query#Proxy", true),
+            Some("Proxy".into())
+        );
+        assert_eq!(
+            routed_proxy_name("https://8.8.8.8/dns-query#Proxy", false),
+            None
+        );
+        assert_eq!(
             parse("https://8.8.8.8/dns-query#默认代理").unwrap(),
             Upstream::Https {
                 host: "8.8.8.8".into(),
@@ -507,7 +529,7 @@ mod tests {
     #[tokio::test]
     async fn unsupported_transport_fails_without_a_network_fallback() {
         assert_eq!(
-            query("quic://1.1.1.1", "example.com", 1, &[])
+            query("quic://1.1.1.1", "example.com", 1, &[], true)
                 .await
                 .err()
                 .unwrap()
