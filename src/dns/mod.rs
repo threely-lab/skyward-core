@@ -102,6 +102,7 @@ struct Entry {
 
 const MAX_HOST_ADDRESSES: usize = 16;
 const LOOKUP_CONCURRENCY: usize = 8;
+const QUERY_CONCURRENCY: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct LookupKey {
@@ -140,6 +141,7 @@ pub struct Resolver {
     generation: Arc<AtomicU64>,
     inflight: Arc<Mutex<HashMap<LookupKey, Arc<tokio::sync::OnceCell<Arc<LookupResult>>>>>>,
     lookup_gate: Arc<Semaphore>,
+    query_gate: Arc<Semaphore>,
     ttl: Duration,
     // Behind a lock so updateDns can replace the nameservers on the live
     // engine's resolver (which is shared behind an Arc, no &mut available).
@@ -154,6 +156,7 @@ impl Resolver {
             generation: Arc::new(AtomicU64::new(0)),
             inflight: Arc::default(),
             lookup_gate: Arc::new(Semaphore::new(LOOKUP_CONCURRENCY)),
+            query_gate: Arc::new(Semaphore::new(QUERY_CONCURRENCY)),
             ttl: Duration::from_secs(60),
             config: Arc::new(RwLock::new(config)),
             system_servers: Arc::new(RwLock::new(SHARED.get()
@@ -304,6 +307,7 @@ impl Resolver {
                 let host = host.to_string();
                 let bootstrap_servers = bootstrap_servers.clone();
                 let chain = chain.clone();
+                let query_gate = self.query_gate.clone();
                 pending.spawn(async move {
                     let query = upstream::query(
                         &server,
@@ -311,6 +315,7 @@ impl Resolver {
                         qtype,
                         &bootstrap_servers,
                         allow_proxy_route,
+                        query_gate,
                     );
                     let answer = match chain {
                         Some(chain) => crate::net::DIAL_CHAIN.scope(chain, query).await,

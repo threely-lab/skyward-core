@@ -1,6 +1,6 @@
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use hyper::body::HttpBody;
@@ -27,16 +27,15 @@ enum Upstream {
     },
 }
 
-const QUERY_CONCURRENCY: usize = 4;
 const MAX_BOOTSTRAP_ADDRESSES: usize = 16;
-static QUERY_GATE: OnceLock<Arc<Semaphore>> = OnceLock::new();
 
-fn query_gate() -> &'static Arc<Semaphore> {
-    QUERY_GATE.get_or_init(|| Arc::new(Semaphore::new(QUERY_CONCURRENCY)))
-}
-
-async fn dns_query_limited(addr: SocketAddr, name: &str, qtype: u16) -> io::Result<DnsAnswer> {
-    let _permit = query_gate()
+async fn dns_query_limited(
+    gate: &Semaphore,
+    addr: SocketAddr,
+    name: &str,
+    qtype: u16,
+) -> io::Result<DnsAnswer> {
+    let _permit = gate
         .acquire()
         .await
         .map_err(|_| invalid("DNS query gate is closed"))?;
@@ -44,12 +43,13 @@ async fn dns_query_limited(addr: SocketAddr, name: &str, qtype: u16) -> io::Resu
 }
 
 async fn exchange_limited(
+    gate: &Semaphore,
     upstream: &Upstream,
     addr: SocketAddr,
     packet: &[u8],
     route: Option<&crate::net::DnsRoute>,
 ) -> io::Result<DnsAnswer> {
-    let _permit = query_gate()
+    let _permit = gate
         .acquire()
         .await
         .map_err(|_| invalid("DNS query gate is closed"))?;
@@ -171,6 +171,7 @@ pub(super) async fn query(
     qtype: u16,
     bootstrap_servers: &[String],
     allow_proxy_route: bool,
+    query_gate: Arc<Semaphore>,
 ) -> io::Result<DnsAnswer> {
     let upstream = parse(server)?;
     let route = match routed_proxy_name(server, allow_proxy_route) {
@@ -189,23 +190,23 @@ pub(super) async fn query(
         let packet = build_query(name, qtype);
         match upstream {
             Upstream::Udp(addr) if route.is_none() => {
-                dns_query_limited(addr, name, qtype).await
+                dns_query_limited(&query_gate, addr, name, qtype).await
             }
             Upstream::Udp(addr) => {
-                exchange_limited(&Upstream::Tcp(addr), addr, &packet, route.as_ref()).await
+                exchange_limited(&query_gate, &Upstream::Tcp(addr), addr, &packet, route.as_ref()).await
             }
             Upstream::Tcp(addr) => {
-                exchange_limited(&Upstream::Tcp(addr), addr, &packet, route.as_ref()).await
+                exchange_limited(&query_gate, &Upstream::Tcp(addr), addr, &packet, route.as_ref()).await
             }
             Upstream::Tls { ref host, port } | Upstream::Https { ref host, port, .. } => {
                 let addresses = if let Ok(ip) = host.parse::<IpAddr>() {
                     vec![ip]
                 } else {
-                    bootstrap(host, bootstrap_servers).await?
+                    bootstrap(host, bootstrap_servers, query_gate.clone()).await?
                 };
                 let mut last = invalid("DNS upstream has no address");
                 for ip in addresses {
-                    match exchange_limited(&upstream, SocketAddr::new(ip, port), &packet, route.as_ref()).await {
+                    match exchange_limited(&query_gate, &upstream, SocketAddr::new(ip, port), &packet, route.as_ref()).await {
                         Ok(answer) => return Ok(answer),
                         Err(error) => last = error,
                     }
@@ -218,7 +219,11 @@ pub(super) async fn query(
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS upstream timed out"))?
 }
 
-async fn bootstrap(host: &str, servers: &[String]) -> io::Result<Vec<IpAddr>> {
+async fn bootstrap(
+    host: &str,
+    servers: &[String],
+    query_gate: Arc<Semaphore>,
+) -> io::Result<Vec<IpAddr>> {
     let sources: Vec<(String, Option<SocketAddr>)> = if servers.is_empty() {
         vec![
             ("https://dns.alidns.com/dns-query".into(), Some("223.5.5.5:443".parse().unwrap())),
@@ -232,6 +237,7 @@ async fn bootstrap(host: &str, servers: &[String]) -> io::Result<Vec<IpAddr>> {
         for qtype in [1, 28] {
             let server = server.clone();
             let host = host.to_string();
+            let query_gate = query_gate.clone();
             let chain = crate::net::DIAL_CHAIN.try_with(Clone::clone).ok();
             pending.spawn(async move {
                 let query = async {
@@ -246,8 +252,8 @@ async fn bootstrap(host: &str, servers: &[String]) -> io::Result<Vec<IpAddr>> {
                         },
                     };
                     match upstream {
-                        Upstream::Udp(_) => dns_query_limited(address, &host, qtype).await,
-                        _ => exchange_limited(&upstream, address, &build_query(&host, qtype), None).await,
+                        Upstream::Udp(_) => dns_query_limited(&query_gate, address, &host, qtype).await,
+                        _ => exchange_limited(&query_gate, &upstream, address, &build_query(&host, qtype), None).await,
                     }
                 };
                 let query = tokio::time::timeout(Duration::from_secs(2), query);
