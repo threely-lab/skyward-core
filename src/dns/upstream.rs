@@ -267,10 +267,13 @@ async fn bootstrap_with_gate(
                         }
                     },
                 };
-                let query_type = |qtype| async move {
-                    match &upstream {
-                        Upstream::Udp(_) => dns_query_limited(&query_gate, address, &host, qtype).await,
-                        _ => exchange_limited(&query_gate, &upstream, address, &build_query(&host, qtype), None).await,
+                let upstream_ref = &upstream;
+                let query_gate_ref = query_gate.as_ref();
+                let host_ref = host.as_str();
+                let query_type = move |qtype| async move {
+                    match upstream_ref {
+                        Upstream::Udp(_) => dns_query_limited(query_gate_ref, address, host_ref, qtype).await,
+                        _ => exchange_limited(query_gate_ref, upstream_ref, address, &build_query(host_ref, qtype), None).await,
                     }
                 };
                 let mut addresses = Vec::new();
