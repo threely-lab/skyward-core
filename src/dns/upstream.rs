@@ -171,6 +171,24 @@ pub(super) async fn query(
     qtype: u16,
     bootstrap_servers: &[String],
     allow_proxy_route: bool,
+) -> io::Result<DnsAnswer> {
+    query_with_gate(
+        server,
+        name,
+        qtype,
+        bootstrap_servers,
+        allow_proxy_route,
+        Arc::new(Semaphore::new(4)),
+    )
+    .await
+}
+
+pub(super) async fn query_with_gate(
+    server: &str,
+    name: &str,
+    qtype: u16,
+    bootstrap_servers: &[String],
+    allow_proxy_route: bool,
     query_gate: Arc<Semaphore>,
 ) -> io::Result<DnsAnswer> {
     let upstream = parse(server)?;
@@ -202,7 +220,7 @@ pub(super) async fn query(
                 let addresses = if let Ok(ip) = host.parse::<IpAddr>() {
                     vec![ip]
                 } else {
-                    bootstrap(host, bootstrap_servers, query_gate.clone()).await?
+                    bootstrap_with_gate(host, bootstrap_servers, query_gate.clone()).await?
                 };
                 let mut last = invalid("DNS upstream has no address");
                 for ip in addresses {
@@ -219,7 +237,7 @@ pub(super) async fn query(
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS upstream timed out"))?
 }
 
-async fn bootstrap(
+async fn bootstrap_with_gate(
     host: &str,
     servers: &[String],
     query_gate: Arc<Semaphore>,
@@ -297,6 +315,10 @@ async fn bootstrap(
     addresses.dedup();
     addresses.truncate(MAX_BOOTSTRAP_ADDRESSES);
     Ok(addresses)
+}
+
+async fn bootstrap(host: &str, servers: &[String]) -> io::Result<Vec<IpAddr>> {
+    bootstrap_with_gate(host, servers, Arc::new(Semaphore::new(4))).await
 }
 
 async fn exchange(

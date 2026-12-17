@@ -309,7 +309,7 @@ impl Resolver {
                 let chain = chain.clone();
                 let query_gate = self.query_gate.clone();
                 pending.spawn(async move {
-                    let query = upstream::query(
+                    let query = upstream::query_with_gate(
                         &server,
                         &host,
                         qtype,
