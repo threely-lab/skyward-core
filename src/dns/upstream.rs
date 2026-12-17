@@ -267,7 +267,7 @@ async fn bootstrap_with_gate(
                         }
                     },
                 };
-                let query_type = |qtype| async {
+                let query_type = |qtype| async move {
                     match &upstream {
                         Upstream::Udp(_) => dns_query_limited(&query_gate, address, &host, qtype).await,
                         _ => exchange_limited(&query_gate, &upstream, address, &build_query(&host, qtype), None).await,
