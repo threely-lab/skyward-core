@@ -208,7 +208,6 @@ impl Resolver {
             return Ok(vec![ip]);
         }
 
-        let started = std::time::Instant::now();
         if let Some(addrs) = self.cached(host) {
             // A cache hit is still a query for the DNS page (Go reports
             // cached records too), split by family so each row shows its
@@ -289,6 +288,7 @@ impl Resolver {
             .acquire()
             .await
             .map_err(|_| "DNS lookup gate is closed".to_string())?;
+        let started = std::time::Instant::now();
         let servers = self.upstreams();
         let bootstrap_servers = Arc::new(self.config.read().unwrap().default_nameserver.clone());
         let mut failure = "no usable DNS upstreams (system DNS has not been supplied)".to_string();
