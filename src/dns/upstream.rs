@@ -267,25 +267,16 @@ async fn bootstrap_with_gate(
                         }
                     },
                 };
-                let ipv4_gate = query_gate.clone();
-                let ipv6_gate = query_gate.clone();
-                let ipv4 = async {
+                let query_type = |qtype| async {
                     match &upstream {
-                        Upstream::Udp(_) => dns_query_limited(&ipv4_gate, address, &host, 1).await,
-                        _ => exchange_limited(&ipv4_gate, &upstream, address, &build_query(&host, 1), None).await,
+                        Upstream::Udp(_) => dns_query_limited(&query_gate, address, &host, qtype).await,
+                        _ => exchange_limited(&query_gate, &upstream, address, &build_query(&host, qtype), None).await,
                     }
                 };
-                let ipv6 = async {
-                    match &upstream {
-                        Upstream::Udp(_) => dns_query_limited(&ipv6_gate, address, &host, 28).await,
-                        _ => exchange_limited(&ipv6_gate, &upstream, address, &build_query(&host, 28), None).await,
-                    }
-                };
-                let (ipv4, ipv6) = tokio::join!(ipv4, ipv6);
                 let mut addresses = Vec::new();
                 let mut rcode = String::new();
                 let mut failure = None;
-                for answer in [ipv4, ipv6] {
+                for answer in [query_type(1).await, query_type(28).await] {
                     match answer {
                         Ok(answer) => {
                             if rcode.is_empty() {
