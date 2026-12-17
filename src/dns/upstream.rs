@@ -1,10 +1,12 @@
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use hyper::body::HttpBody;
 use hyper::{Body, Request, Uri};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use crate::adapter::tls::connect_tls_http1;
@@ -23,6 +25,35 @@ enum Upstream {
         port: u16,
         path: String,
     },
+}
+
+const QUERY_CONCURRENCY: usize = 4;
+const MAX_BOOTSTRAP_ADDRESSES: usize = 16;
+static QUERY_GATE: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+fn query_gate() -> &'static Arc<Semaphore> {
+    QUERY_GATE.get_or_init(|| Arc::new(Semaphore::new(QUERY_CONCURRENCY)))
+}
+
+async fn dns_query_limited(addr: SocketAddr, name: &str, qtype: u16) -> io::Result<DnsAnswer> {
+    let _permit = query_gate()
+        .acquire()
+        .await
+        .map_err(|_| invalid("DNS query gate is closed"))?;
+    crate::net::dns_query(addr, name, qtype).await
+}
+
+async fn exchange_limited(
+    upstream: &Upstream,
+    addr: SocketAddr,
+    packet: &[u8],
+    route: Option<&crate::net::DnsRoute>,
+) -> io::Result<DnsAnswer> {
+    let _permit = query_gate()
+        .acquire()
+        .await
+        .map_err(|_| invalid("DNS query gate is closed"))?;
+    exchange(upstream, addr, packet, route).await
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -158,13 +189,13 @@ pub(super) async fn query(
         let packet = build_query(name, qtype);
         match upstream {
             Upstream::Udp(addr) if route.is_none() => {
-                crate::net::dns_query(addr, name, qtype).await
+                dns_query_limited(addr, name, qtype).await
             }
             Upstream::Udp(addr) => {
-                exchange(&Upstream::Tcp(addr), addr, &packet, route.as_ref()).await
+                exchange_limited(&Upstream::Tcp(addr), addr, &packet, route.as_ref()).await
             }
             Upstream::Tcp(addr) => {
-                exchange(&Upstream::Tcp(addr), addr, &packet, route.as_ref()).await
+                exchange_limited(&Upstream::Tcp(addr), addr, &packet, route.as_ref()).await
             }
             Upstream::Tls { ref host, port } | Upstream::Https { ref host, port, .. } => {
                 let addresses = if let Ok(ip) = host.parse::<IpAddr>() {
@@ -174,7 +205,7 @@ pub(super) async fn query(
                 };
                 let mut last = invalid("DNS upstream has no address");
                 for ip in addresses {
-                    match exchange(&upstream, SocketAddr::new(ip, port), &packet, route.as_ref()).await {
+                    match exchange_limited(&upstream, SocketAddr::new(ip, port), &packet, route.as_ref()).await {
                         Ok(answer) => return Ok(answer),
                         Err(error) => last = error,
                     }
@@ -215,8 +246,8 @@ async fn bootstrap(host: &str, servers: &[String]) -> io::Result<Vec<IpAddr>> {
                         },
                     };
                     match upstream {
-                        Upstream::Udp(_) => crate::net::dns_query(address, &host, qtype).await,
-                        _ => exchange(&upstream, address, &build_query(&host, qtype), None).await,
+                        Upstream::Udp(_) => dns_query_limited(address, &host, qtype).await,
+                        _ => exchange_limited(&upstream, address, &build_query(&host, qtype), None).await,
                     }
                 };
                 let query = tokio::time::timeout(Duration::from_secs(2), query);
@@ -258,6 +289,7 @@ async fn bootstrap(host: &str, servers: &[String]) -> io::Result<Vec<IpAddr>> {
     }
     addresses.sort_unstable();
     addresses.dedup();
+    addresses.truncate(MAX_BOOTSTRAP_ADDRESSES);
     Ok(addresses)
 }
 

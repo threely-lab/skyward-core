@@ -5,6 +5,7 @@ use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use crate::config::DnsConfig;
@@ -99,6 +100,19 @@ struct Entry {
     addrs: Vec<IpAddr>,
 }
 
+const MAX_HOST_ADDRESSES: usize = 16;
+const LOOKUP_CONCURRENCY: usize = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct LookupKey {
+    generation: u64,
+    host: String,
+    initiator: &'static str,
+    chain: Vec<String>,
+}
+
+type LookupResult = Result<Vec<IpAddr>, String>;
+
 #[derive(Debug, Default)]
 struct AnswerCache {
     entries: HashMap<String, Entry>,
@@ -124,6 +138,8 @@ pub(crate) fn shared_cache_bytes() -> usize {
 pub struct Resolver {
     cache: Arc<Mutex<AnswerCache>>,
     generation: Arc<AtomicU64>,
+    inflight: Arc<Mutex<HashMap<LookupKey, Arc<tokio::sync::OnceCell<Arc<LookupResult>>>>>>,
+    lookup_gate: Arc<Semaphore>,
     ttl: Duration,
     // Behind a lock so updateDns can replace the nameservers on the live
     // engine's resolver (which is shared behind an Arc, no &mut available).
@@ -136,6 +152,8 @@ impl Resolver {
         Self {
             cache: Arc::default(),
             generation: Arc::new(AtomicU64::new(0)),
+            inflight: Arc::default(),
+            lookup_gate: Arc::new(Semaphore::new(LOOKUP_CONCURRENCY)),
             ttl: Duration::from_secs(60),
             config: Arc::new(RwLock::new(config)),
             system_servers: Arc::new(RwLock::new(SHARED.get()
@@ -211,6 +229,66 @@ impl Resolver {
         }
 
         let generation = self.generation.load(Ordering::Relaxed);
+        let allow_proxy_route = initiator != "proxy";
+        let chain = if allow_proxy_route {
+            crate::net::DIAL_CHAIN.try_with(Clone::clone).ok()
+        } else {
+            None
+        };
+        let key = LookupKey {
+            generation,
+            host: host.to_string(),
+            initiator,
+            chain: chain
+                .as_ref()
+                .map(|chain| (*chain.names).clone())
+                .unwrap_or_default(),
+        };
+        let lookup = {
+            let mut inflight = self.inflight.lock().unwrap();
+            inflight
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new()))
+                .clone()
+        };
+        let result = lookup
+            .get_or_init(|| async {
+                Arc::new(
+                    self.resolve_uncached(host, initiator, generation, allow_proxy_route, chain)
+                        .await,
+                )
+            })
+            .await
+            .clone();
+        let mut inflight = self.inflight.lock().unwrap();
+        if inflight
+            .get(&key)
+            .is_some_and(|current| Arc::ptr_eq(current, &lookup))
+        {
+            inflight.remove(&key);
+        }
+        match result.as_ref() {
+            Ok(addrs) => Ok(addrs.clone()),
+            Err(error) => Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                error.clone(),
+            )),
+        }
+    }
+
+    async fn resolve_uncached(
+        &self,
+        host: &str,
+        initiator: &'static str,
+        generation: u64,
+        allow_proxy_route: bool,
+        chain: Option<crate::net::DialChain>,
+    ) -> LookupResult {
+        let _lookup_permit = self
+            .lookup_gate
+            .acquire()
+            .await
+            .map_err(|_| "DNS lookup gate is closed".to_string())?;
         let servers = self.upstreams();
         let bootstrap_servers = Arc::new(self.config.read().unwrap().default_nameserver.clone());
         let mut failure = "no usable DNS upstreams (system DNS has not been supplied)".to_string();
@@ -220,17 +298,12 @@ impl Resolver {
         // upstreams may themselves be configured through that same proxy;
         // reusing the dial chain here would recursively resolve the proxy
         // server through the DNS upstream routed through that proxy.
-        let allow_proxy_route = initiator != "proxy";
         for qtype in [1u16, 28u16] {
             for server in &servers {
                 let server = server.clone();
                 let host = host.to_string();
                 let bootstrap_servers = bootstrap_servers.clone();
-                let chain = if allow_proxy_route {
-                    crate::net::DIAL_CHAIN.try_with(Clone::clone).ok()
-                } else {
-                    None
-                };
+                let chain = chain.clone();
                 pending.spawn(async move {
                     let query = upstream::query(
                         &server,
@@ -271,7 +344,11 @@ impl Resolver {
             let qname = if qtype == 1 { "A" } else { "AAAA" };
             let (found, rcode, error) = match answer {
                 Ok(answer) => {
-                    let found = if qtype == 1 { v4_only(&answer.addrs) } else { v6_only(&answer.addrs) };
+                    let found = if qtype == 1 {
+                        v4_only(&answer.addrs)
+                    } else {
+                        v6_only(&answer.addrs)
+                    };
                     if found.is_empty() {
                         failure = format!("{} returned no {} records", answer.rcode, qname);
                     }
@@ -287,7 +364,9 @@ impl Resolver {
             if !found.is_empty() {
                 resolved[family] = true;
                 addrs.extend(found);
-                deadline.get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_millis(100));
+                deadline.get_or_insert_with(|| {
+                    tokio::time::Instant::now() + Duration::from_millis(100)
+                });
                 if resolved.iter().all(|resolved| *resolved) {
                     break;
                 }
@@ -295,12 +374,12 @@ impl Resolver {
         }
         drop(pending);
         if addrs.is_empty() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("no DNS answer for {}: {}", host, failure),
-            ));
+            return Err(format!("no DNS answer for {}: {}", host, failure));
         }
 
+        addrs.sort_unstable();
+        addrs.dedup();
+        addrs.truncate(MAX_HOST_ADDRESSES);
         addrs.sort_by_key(IpAddr::is_ipv6);
         let mut cache = self.cache.lock().unwrap();
         if generation == self.generation.load(Ordering::Relaxed) {
@@ -421,18 +500,50 @@ mod tests {
     async fn dns_server(answers: &[(u16, &[u8])]) -> (String, tokio::task::JoinHandle<()>) {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let address = socket.local_addr().unwrap().to_string();
-        let answers: Vec<(u16, Vec<u8>)> = answers.iter().map(|(qtype, bytes)| (*qtype, bytes.to_vec())).collect();
+        let answers: Vec<(u16, Vec<u8>)> = answers
+            .iter()
+            .map(|(qtype, bytes)| (*qtype, bytes.to_vec()))
+            .collect();
         let task = tokio::spawn(async move {
             let mut buffer = [0; 512];
             loop {
                 let (size, peer) = socket.recv_from(&mut buffer).await.unwrap();
                 let qtype = u16::from_be_bytes([buffer[size - 4], buffer[size - 3]]);
-                let Some((_, bytes)) = answers.iter().find(|(kind, _)| *kind == qtype) else { continue };
+                let Some((_, bytes)) = answers.iter().find(|(kind, _)| *kind == qtype) else {
+                    continue;
+                };
                 let response = dns_response(&buffer[..size], bytes);
                 socket.send_to(&response, peer).await.unwrap();
             }
         });
         (address, task)
+    }
+
+    async fn counted_dns_server(
+        answers: &[(u16, &[u8])],
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = socket.local_addr().unwrap().to_string();
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = count.clone();
+        let answers: Vec<(u16, Vec<u8>)> = answers
+            .iter()
+            .map(|(qtype, bytes)| (*qtype, bytes.to_vec()))
+            .collect();
+        let task = tokio::spawn(async move {
+            let mut buffer = [0; 512];
+            loop {
+                let (size, peer) = socket.recv_from(&mut buffer).await.unwrap();
+                seen.fetch_add(1, Ordering::Relaxed);
+                let qtype = u16::from_be_bytes([buffer[size - 4], buffer[size - 3]]);
+                let Some((_, bytes)) = answers.iter().find(|(kind, _)| *kind == qtype) else {
+                    continue;
+                };
+                let response = dns_response(&buffer[..size], bytes);
+                socket.send_to(&response, peer).await.unwrap();
+            }
+        });
+        (address, count, task)
     }
 
     #[tokio::test]
@@ -463,6 +574,31 @@ mod tests {
         let result = resolver.resolve("example.invalid").await;
         task.abort();
         assert_eq!(result.unwrap(), vec!["192.0.2.1".parse::<IpAddr>().unwrap(), "2001:db8::1".parse().unwrap()]);
+    }
+
+    #[tokio::test]
+    async fn concurrent_cache_misses_share_one_lookup() {
+        let ipv6 = "2001:db8::1".parse::<std::net::Ipv6Addr>().unwrap().octets();
+        let (server, count, task) =
+            counted_dns_server(&[(1, &[192, 0, 2, 1]), (28, &ipv6)]).await;
+        let mut config = DnsConfig::default();
+        config.nameserver = vec![server];
+        let resolver = Arc::new(Resolver::new(config));
+        let start = Arc::new(tokio::sync::Barrier::new(16));
+        let mut lookups = Vec::new();
+        for _ in 0..16 {
+            let resolver = resolver.clone();
+            let start = start.clone();
+            lookups.push(tokio::spawn(async move {
+                start.wait().await;
+                resolver.resolve("example.invalid").await
+            }));
+        }
+        for lookup in lookups {
+            assert_eq!(lookup.await.unwrap().unwrap().len(), 2);
+        }
+        task.abort();
+        assert_eq!(count.load(Ordering::Relaxed), 2);
     }
 
     async fn configured_bootstrap_reaches_encrypted_upstream(scheme: &str) {

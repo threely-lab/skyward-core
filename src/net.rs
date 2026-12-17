@@ -187,6 +187,8 @@ pub(crate) fn build_query(name: &str, qtype: u16) -> Vec<u8> {
 
 /// Parse the first A/AAAA answer from a DNS response.
 fn parse_response(packet: &[u8]) -> Option<Vec<IpAddr>> {
+    const MAX_DNS_ANSWERS: usize = 32;
+
     if packet.len() < 12 {
         return None;
     }
@@ -199,8 +201,11 @@ fn parse_response(packet: &[u8]) -> Option<Vec<IpAddr>> {
         pos += 4;
     }
 
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(ancount.min(MAX_DNS_ANSWERS));
     for _ in 0..ancount {
+        if out.len() >= MAX_DNS_ANSWERS {
+            break;
+        }
         pos = skip_name(packet, pos)?;
         if pos + 10 > packet.len() {
             return None;
@@ -343,6 +348,19 @@ mod tests {
         p.extend_from_slice(&[1, 2, 3, 4]);
         let out = parse_response(&p).unwrap();
         assert!(out.contains(&"1.2.3.4".parse::<IpAddr>().unwrap()));
+    }
+
+    #[test]
+    fn caps_dns_answer_addresses() {
+        let mut packet = build_query("example.com", 1);
+        packet[2..4].copy_from_slice(&[0x81, 0x80]);
+        packet[6..8].copy_from_slice(&40u16.to_be_bytes());
+        for value in 0..40u8 {
+            packet.extend_from_slice(&[
+                0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, value,
+            ]);
+        }
+        assert_eq!(parse_response(&packet).unwrap().len(), 32);
     }
 
     #[test]
