@@ -697,7 +697,10 @@ mod tests {
             hops: vec![Arc::new(crate::adapter::RejectOutbound::new("blocked"))],
             names: Arc::new(vec!["blocked".into()]),
         };
-        let error = crate::net::DIAL_CHAIN.scope(chain, resolver.resolve("example.invalid")).await.unwrap_err();
+        let error = crate::net::DIAL_CHAIN
+            .scope(chain, resolver.resolve_first("example.invalid"))
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("rejected by rule"), "{error}");
     }
 
