@@ -252,36 +252,64 @@ async fn bootstrap_with_gate(
     };
     let mut pending = JoinSet::new();
     for (server, address) in sources {
-        for qtype in [1, 28] {
-            let server = server.clone();
-            let host = host.to_string();
-            let query_gate = query_gate.clone();
-            let chain = crate::net::DIAL_CHAIN.try_with(Clone::clone).ok();
-            pending.spawn(async move {
-                let query = async {
-                    let upstream = parse(&server)?;
-                    let address = match address {
-                        Some(address) => address,
-                        None => match &upstream {
-                            Upstream::Udp(address) | Upstream::Tcp(address) => *address,
-                            Upstream::Tls { host, port } | Upstream::Https { host, port, .. } => {
-                                SocketAddr::new(host.parse().map_err(|_| invalid("default-nameserver must use an IP address"))?, *port)
-                            }
-                        },
-                    };
-                    match upstream {
-                        Upstream::Udp(_) => dns_query_limited(&query_gate, address, &host, qtype).await,
-                        _ => exchange_limited(&query_gate, &upstream, address, &build_query(&host, qtype), None).await,
+        let host = host.to_string();
+        let query_gate = query_gate.clone();
+        let chain = crate::net::DIAL_CHAIN.try_with(Clone::clone).ok();
+        pending.spawn(async move {
+            let query = async {
+                let upstream = parse(&server)?;
+                let address = match address {
+                    Some(address) => address,
+                    None => match &upstream {
+                        Upstream::Udp(address) | Upstream::Tcp(address) => *address,
+                        Upstream::Tls { host, port } | Upstream::Https { host, port, .. } => {
+                            SocketAddr::new(host.parse().map_err(|_| invalid("default-nameserver must use an IP address"))?, *port)
+                        }
+                    },
+                };
+                let ipv4_gate = query_gate.clone();
+                let ipv6_gate = query_gate.clone();
+                let ipv4 = async {
+                    match &upstream {
+                        Upstream::Udp(_) => dns_query_limited(&ipv4_gate, address, &host, 1).await,
+                        _ => exchange_limited(&ipv4_gate, &upstream, address, &build_query(&host, 1), None).await,
                     }
                 };
-                let query = tokio::time::timeout(Duration::from_secs(2), query);
-                let answer = match chain {
-                    Some(chain) => crate::net::DIAL_CHAIN.scope(chain, query).await,
-                    None => query.await,
-                }.unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "bootstrap timed out")));
-                (server, answer)
-            });
-        }
+                let ipv6 = async {
+                    match &upstream {
+                        Upstream::Udp(_) => dns_query_limited(&ipv6_gate, address, &host, 28).await,
+                        _ => exchange_limited(&ipv6_gate, &upstream, address, &build_query(&host, 28), None).await,
+                    }
+                };
+                let (ipv4, ipv6) = tokio::join!(ipv4, ipv6);
+                let mut addresses = Vec::new();
+                let mut rcode = String::new();
+                let mut failure = None;
+                for answer in [ipv4, ipv6] {
+                    match answer {
+                        Ok(answer) => {
+                            if rcode.is_empty() {
+                                rcode = answer.rcode;
+                            }
+                            addresses.extend(answer.addrs);
+                        }
+                        Err(error) => failure = Some(error),
+                    }
+                }
+                if !addresses.is_empty() {
+                    Ok(DnsAnswer { addrs: addresses, rcode })
+                } else {
+                    Err(failure.unwrap_or_else(|| invalid("bootstrap returned no addresses")))
+                }
+            };
+            let query = tokio::time::timeout(Duration::from_secs(2), query);
+            let answer = match chain {
+                Some(chain) => crate::net::DIAL_CHAIN.scope(chain, query).await,
+                None => query.await,
+            }
+            .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "bootstrap timed out")));
+            (server, answer)
+        });
     }
     let mut failure = "no bootstrap DNS answers".to_string();
     let mut addresses = Vec::new();
