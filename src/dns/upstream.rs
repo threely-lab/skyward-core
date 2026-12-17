@@ -279,7 +279,11 @@ async fn bootstrap_with_gate(
                 let mut addresses = Vec::new();
                 let mut rcode = String::new();
                 let mut failure = None;
-                for answer in [query_type(1).await, query_type(28).await] {
+                let ipv4 = query_type(1).await;
+                if matches!(&ipv4, Ok(answer) if !answer.addrs.is_empty()) {
+                    return ipv4;
+                }
+                for answer in [ipv4, query_type(28).await] {
                     match answer {
                         Ok(answer) => {
                             if rcode.is_empty() {
