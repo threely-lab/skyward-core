@@ -2539,8 +2539,39 @@ impl Machine {
     /// controls. Returns false (and keeps the old file) when the state
     /// would exceed 1 MiB — Go discards oversize state on load, so
     /// never write it.
+    ///
+    /// Serialize through a bounded writer rather than `to_string`: on
+    /// Android an oversized snapshot used to grow an unbounded String via
+    /// realloc until Scudo aborted with `internal map failure (Out of
+    /// memory)` before the 1 MiB size check could ever run.
     pub fn save_snapshot(&self, path: &std::path::Path) -> bool {
         use base64::Engine;
+        use std::io::{BufWriter, Write};
+
+        const MAX_SNAPSHOT_BYTES: usize = 1_048_576;
+
+        struct LimitedWriter<W> {
+            inner: W,
+            written: usize,
+            limit: usize,
+        }
+        impl<W: Write> Write for LimitedWriter<W> {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.written.saturating_add(buf.len()) > self.limit {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "snapshot exceeds size limit",
+                    ));
+                }
+                let n = self.inner.write(buf)?;
+                self.written += n;
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.inner.flush()
+            }
+        }
+
         let doc = serde_json::json!({
             "v": 1,
             "salt": base64::engine::general_purpose::STANDARD.encode(&self.salt),
@@ -2548,14 +2579,20 @@ impl Machine {
             "evidence": self.evidence,
             "controls": self.controls,
         });
-        let text = match serde_json::to_string(&doc) {
-            Ok(t) => t,
-            Err(_) => return false,
+        let tmp = path.with_extension("json.tmp");
+        let Ok(file) = std::fs::File::create(&tmp) else {
+            return false;
         };
-        if text.len() > 1_048_576 {
+        let mut writer = LimitedWriter {
+            inner: BufWriter::new(file),
+            written: 0,
+            limit: MAX_SNAPSHOT_BYTES,
+        };
+        if serde_json::to_writer(&mut writer, &doc).is_err() || writer.flush().is_err() {
+            let _ = std::fs::remove_file(&tmp);
             return false;
         }
-        std::fs::write(path, text).is_ok()
+        std::fs::rename(&tmp, path).is_ok()
     }
 
     /// Load a snapshot written by `save_snapshot`. A wrong version, an
@@ -3101,6 +3138,25 @@ mod tests {
         let mut m3 = Machine::new();
         assert!(!m3.load_snapshot(&path));
         assert!(m3.controls.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_oversize_is_rejected_without_unbounded_alloc() {
+        let mut m = Machine::new();
+        // Inflate controls beyond the 1 MiB snapshot cap.
+        for i in 0..4000 {
+            m.controls.insert(
+                format!("group-{i}-{}", "x".repeat(400)),
+                ControlRecord::default(),
+            );
+        }
+        let dir = std::env::temp_dir().join("rcx_machine_oversize_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("snapshot.json");
+        let _ = std::fs::write(&path, "original");
+        assert!(!m.save_snapshot(&path));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
