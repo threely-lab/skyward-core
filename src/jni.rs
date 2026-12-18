@@ -35,40 +35,64 @@ static TUN_WAKE: OnceLock<Arc<tokio::sync::Notify>> = OnceLock::new();
 /// Ask Android's VpnService to keep a socket out of the VPN tunnel. Every
 /// outbound connection the core makes must go through this, otherwise the
 /// kernel routes it back into our own TUN and nothing can connect.
-pub fn protect_fd(fd: i32) -> bool {
+#[cfg(not(target_os = "android"))]
+pub fn protect_fd(_fd: i32) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(target_os = "android")]
+pub fn protect_fd(fd: i32) -> std::io::Result<()> {
     // Clone the GlobalRef out of the lock before calling Java. protect() is
     // a hot path for every outbound socket; holding the mutex across the JNI
     // call also deadlocks if Java re-enters native and touches TUN_HANDLER.
     let handler = TUN_HANDLER.lock().ok().and_then(|g| g.as_ref().cloned());
     let Some(handler) = handler else {
         protect_diag("no protect handler registered");
-        return false;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Android VPN protect handler is unavailable",
+        ));
     };
     let Some(vm) = JAVA_VM.get() else {
         protect_diag("no JavaVM for protect");
-        return false;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Android JavaVM is unavailable for socket protection",
+        ));
     };
     let Ok(mut env) = vm.attach_current_thread() else {
         protect_diag("attach_current_thread failed for protect");
-        return false;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "could not attach thread for Android socket protection",
+        ));
     };
     let result = env.call_method(handler.as_obj(), "protect", "(I)Z", &[JValue::Int(fd)]);
     match result {
         Ok(v) => {
             let ok = v.z().unwrap_or(false);
-            if !ok {
+            if ok {
+                Ok(())
+            } else {
                 protect_diag(&format!("protect({}) returned false", fd));
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "VpnService.protect returned false",
+                ))
             }
-            ok
         }
         Err(e) => {
             protect_diag(&format!("protect({}) failed: {}", fd, e));
-            false
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("VpnService.protect failed: {}", e),
+            ))
         }
     }
 }
 
 /// Report protect() problems, but only the first few so the log stays readable.
+#[cfg(target_os = "android")]
 fn protect_diag(message: &str) {
     static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     if COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 10 {

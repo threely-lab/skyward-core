@@ -55,7 +55,7 @@ pub async fn connect_tcp(addr: SocketAddr) -> io::Result<BoxedStream> {
     } else {
         TcpSocket::new_v6()?
     };
-    crate::jni::protect_fd(socket.as_raw_fd());
+    crate::jni::protect_fd(socket.as_raw_fd())?;
     let stream = socket
         .connect(addr)
         .await
@@ -102,7 +102,7 @@ pub async fn dns_query(server: SocketAddr, name: &str, qtype: u16) -> io::Result
     } else {
         UdpSocket::bind(("[::]", 0)).await?
     };
-    crate::jni::protect_fd(socket.as_raw_fd());
+    crate::jni::protect_fd(socket.as_raw_fd())?;
     socket.connect(server).await?;
 
     let query = build_query(name, qtype);

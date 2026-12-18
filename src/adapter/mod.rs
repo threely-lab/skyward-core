@@ -139,7 +139,7 @@ impl Outbound for DirectOutbound {
                     continue;
                 }
             };
-            crate::jni::protect_fd(std::os::fd::AsRawFd::as_raw_fd(&socket));
+            crate::jni::protect_fd(std::os::fd::AsRawFd::as_raw_fd(&socket))?;
             match socket.connect(addr).await {
                 Ok(()) => return Ok(Box::new(DirectPacketConn { socket })),
                 Err(e) => last_error = Some(e),
