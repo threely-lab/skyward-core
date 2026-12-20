@@ -22,6 +22,8 @@ use serde_json::{json, Value};
 
 use crate::tunnel::connection::ConnectionInfo;
 
+const HISTORY_RETENTION: Duration = Duration::from_secs(90 * 24 * 60 * 60);
+
 fn now_millis() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -110,9 +112,11 @@ fn load(state: &mut HistoryState) {
     let Some(path) = &state.path else { return };
     let Ok(text) = fs::read_to_string(path) else { return };
     let Ok(saved) = serde_json::from_str::<Persisted>(&text) else { return };
+    let cutoff = now_millis().saturating_sub(HISTORY_RETENTION.as_millis() as i64);
     state.rows = saved
         .rows
         .into_iter()
+        .filter(|row| row.hour >= cutoff)
         .map(|row| (row.id.clone(), row))
         .collect();
     state.revision = saved.revision;
@@ -129,6 +133,11 @@ fn save(state: &HistoryState) {
     if let Ok(text) = serde_json::to_string(&persisted) {
         let _ = fs::write(path, text);
     }
+}
+
+fn prune_old_rows(state: &mut HistoryState, now_ms: i64) {
+    let cutoff = now_ms.saturating_sub(HISTORY_RETENTION.as_millis() as i64);
+    state.rows.retain(|_, row| row.hour >= cutoff);
 }
 
 fn bucket_key(
@@ -236,6 +245,7 @@ fn sample_at(snapshot: Vec<ConnectionInfo>, now_ms: i64) {
         row.runtime += delta.runtime;
         row.revision = rev;
     }
+    prune_old_rows(&mut s, now_ms);
 
     // `last` holds the newest totals for live connections; sample_with resets
     // it to the current snapshot after this function returns.
@@ -298,6 +308,7 @@ pub fn record_reject(host: &str, rule: &str, node: &str, network: &str, process:
     });
     row.connections += 1;
     row.revision = rev;
+    prune_old_rows(&mut s, now_millis());
     save(&s);
 }
 

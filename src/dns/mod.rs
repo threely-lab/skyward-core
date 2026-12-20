@@ -117,6 +117,8 @@ pub struct Resolver {
 }
 
 impl Resolver {
+    const MAX_CACHE_ENTRIES: usize = 512;
+
     pub fn new(config: DnsConfig) -> Self {
         Self {
             cache: Arc::new(Mutex::new(HashMap::new())),
@@ -221,6 +223,13 @@ impl Resolver {
         }
 
         let mut cache = self.cache.lock().unwrap();
+        let now = Instant::now();
+        cache.retain(|_, entry| entry.expires > now);
+        if cache.len() >= Self::MAX_CACHE_ENTRIES {
+            if let Some(key) = cache.keys().next().cloned() {
+                cache.remove(&key);
+            }
+        }
         cache.insert(
             host.to_string(),
             Entry {
@@ -287,11 +296,15 @@ impl Resolver {
     }
 
     fn cached(&self, host: &str) -> Option<Vec<IpAddr>> {
-        let cache = self.cache.lock().unwrap();
-        match cache.get(host) {
-            Some(entry) if entry.expires > Instant::now() => Some(entry.addrs.clone()),
-            _ => None,
+        let mut cache = self.cache.lock().unwrap();
+        let Some(entry) = cache.get(host) else {
+            return None;
+        };
+        if entry.expires > Instant::now() {
+            return Some(entry.addrs.clone());
         }
+        cache.remove(host);
+        None
     }
 }
 
