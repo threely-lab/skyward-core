@@ -204,8 +204,12 @@ async fn route(req: Request<Body>, state: Arc<AppState>) -> Response<Body> {
         }
 
         (Method::PUT, p) if p.starts_with("/proxies/") => {
-            let group = p.trim_start_matches("/proxies/").to_string();
+            // Group and member names reach this route percent-encoded (mihomo
+            // clients encode the path), and subscriptions are full of Chinese
+            // names, so decode both before looking them up.
+            let group = percent_decode(p.trim_start_matches("/proxies/"));
             let member = query_param(query.as_deref(), "name")
+                .map(|name| percent_decode(&name))
                 .or_else(|| body_field(&body_bytes, "name"))
                 .unwrap_or_default();
             let engine = crate::live_engine(&state).await;
