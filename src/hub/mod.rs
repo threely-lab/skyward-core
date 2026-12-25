@@ -145,12 +145,22 @@ async fn route(req: Request<Body>, state: Arc<AppState>) -> Response<Body> {
         }
 
         (Method::GET, "/connections") => {
-            let items = crate::live_engine(&state).await.connections.snapshot().await;
-            json(StatusCode::OK, serde_json::json!({ "connections": items }))
+            let snapshot = crate::live_engine(&state).await.connections.snapshot_json().await;
+            json(StatusCode::OK, snapshot)
         }
 
         (Method::DELETE, "/connections") => {
             json(StatusCode::OK, serde_json::json!({ "status": "ok" }))
+        }
+
+        (Method::DELETE, p) if p.starts_with("/connections/") && p.len() > 13 => {
+            let id = percent_decode(&p["/connections/".len()..]);
+            let engine = crate::live_engine(&state).await;
+            if engine.connections.close(&id).await {
+                json(StatusCode::OK, serde_json::json!({ "status": "ok" }))
+            } else {
+                json(StatusCode::NOT_FOUND, serde_json::json!({ "error": "unknown connection" }))
+            }
         }
 
         (Method::PUT, "/configs") => {
