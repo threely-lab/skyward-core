@@ -32,11 +32,31 @@ static TUN_START_LOCK: Mutex<()> = Mutex::new(());
 static TOKIO_RUNTIME: OnceLock<Option<tokio::runtime::Runtime>> = OnceLock::new();
 static TUN_WAKE: OnceLock<Arc<tokio::sync::Notify>> = OnceLock::new();
 
-/// Ask Android's VpnService to keep a socket out of the VPN tunnel. Every
-/// outbound connection the core makes must go through this, otherwise the
-/// kernel routes it back into our own TUN and nothing can connect.
+/// Keep the kernel's own sockets out of its TUN. On Linux that is a socket
+/// mark the routing rule in `tun::linux` reads; with no TUN running the mark
+/// is zero and the call is a no-op.
 #[cfg(not(target_os = "android"))]
-pub fn protect_fd(_fd: i32) -> std::io::Result<()> {
+pub fn protect_fd(fd: i32) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let mark = crate::tun::linux::mark();
+        if mark != 0 {
+            let value: libc::c_uint = mark;
+            let rc = unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_MARK,
+                    &value as *const libc::c_uint as *const libc::c_void,
+                    std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
+                )
+            };
+            if rc < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+    }
+    let _ = fd;
     Ok(())
 }
 

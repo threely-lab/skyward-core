@@ -56,7 +56,14 @@ impl AppState {
         let path = self.config_path.read().await.clone();
         let config = Config::load(&path)?;
         let data_dir = path.parent().unwrap_or_else(|| Path::new("."));
-        *self.engine.write().await = Arc::new(Engine::new(config, self.traffic.clone(), data_dir).await);
+        let engine = Arc::new(Engine::new(config, self.traffic.clone(), data_dir).await);
+        #[cfg(all(target_os = "linux", not(target_os = "android")))]
+        let tun_enabled = engine.config.tun.as_ref().map(|tun| tun.enable).unwrap_or(false);
+        *self.engine.write().await = engine.clone();
+        #[cfg(all(target_os = "linux", not(target_os = "android")))]
+        if tun_enabled {
+            crate::tun::linux::restart(engine).await;
+        }
         tracing::info!("configuration reloaded from {}", path.display());
         Ok(())
     }
@@ -138,5 +145,16 @@ pub async fn spawn_listeners(state: Arc<AppState>) -> Vec<JoinHandle<()>> {
             }
         }));
     }
+
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    {
+        let engine = live_engine(&state).await;
+        if let Some(tun) = engine.config.tun.clone().filter(|tun| tun.enable) {
+            if let Err(e) = crate::tun::linux::start(&tun, engine).await {
+                tracing::error!("TUN inbound failed to start: {}", e);
+            }
+        }
+    }
+
     handles
 }

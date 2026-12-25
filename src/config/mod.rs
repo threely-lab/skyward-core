@@ -38,6 +38,9 @@ pub struct Config {
     pub proxy_providers: HashMap<String, ProxyProviderDef>,
     pub rules: Vec<String>,
     pub dns: Option<DnsConfig>,
+    /// TUN inbound. Android passes the device in from VpnService; on Linux the
+    /// kernel creates the interface and the policy routes itself.
+    pub tun: Option<TunSection>,
     /// User-defined proxy chains, materialised into cloned nodes + hidden
     /// groups by [Config::materialize_chains] at load time.
     #[serde(default)]
@@ -45,6 +48,29 @@ pub struct Config {
     /// Filled by materialize_chains; not deserialized from YAML.
     #[serde(skip)]
     pub chain_reports: Vec<ChainReport>,
+}
+
+/// mihomo's `tun:` block, narrowed to what the Linux inbound implements.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct TunSection {
+    pub enable: bool,
+    #[serde(rename = "interface-name")]
+    pub interface_name: Option<String>,
+    pub stack: Option<String>,
+    pub mtu: Option<usize>,
+    /// CIDRs routed into the device. Empty means `0.0.0.0/0`.
+    #[serde(rename = "route-address")]
+    pub route_address: Vec<String>,
+    /// Destinations kept on the machine's own table (LAN, management nets).
+    #[serde(rename = "route-exclude-address")]
+    pub route_exclude_address: Vec<String>,
+    /// Interfaces whose traffic is captured. `lo` means host-generated only;
+    /// an empty list captures every interface.
+    #[serde(rename = "include-interface")]
+    pub include_interface: Vec<String>,
+    #[serde(rename = "dns-hijack")]
+    pub dns_hijack: Vec<String>,
 }
 
 /// One user-defined chain: 2-3 hops, entry first, exit last. The core clones
@@ -95,6 +121,7 @@ impl Default for Config {
             proxy_providers: HashMap::new(),
             rules: Vec::new(),
             dns: None,
+            tun: None,
             chains: Vec::new(),
             chain_reports: Vec::new(),
         }
@@ -635,6 +662,25 @@ rules:
         assert_eq!(c.external_controller.as_deref(), Some("127.0.0.1:9090"));
         assert_eq!(c.proxy_groups.len(), 1);
         assert_eq!(c.dns.unwrap().enhanced_mode, "fake-ip");
+    }
+
+    #[test]
+    fn parses_tun_section() {
+        let yaml = r#"
+tun:
+  enable: true
+  interface-name: skyward
+  mtu: 9000
+  include-interface: [lo]
+  route-exclude-address: [192.168.0.0/16]
+"#;
+        let tun = Config::from_str(yaml).unwrap().tun.unwrap();
+        assert!(tun.enable);
+        assert_eq!(tun.interface_name.as_deref(), Some("skyward"));
+        assert_eq!(tun.mtu, Some(9000));
+        assert_eq!(tun.include_interface, vec!["lo"]);
+        assert_eq!(tun.route_exclude_address, vec!["192.168.0.0/16"]);
+        assert!(Config::from_str("mode: rule").unwrap().tun.is_none());
     }
 
     #[test]

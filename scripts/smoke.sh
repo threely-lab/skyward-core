@@ -105,5 +105,14 @@ curl -s --max-time 5 http://127.0.0.1:19090/proxies | grep -q 'DIRECT' \
   && echo "PASS /proxies" || { echo "FAIL /proxies" >&2; exit 1; }
 curl -s --max-time 5 http://127.0.0.1:19090/connections | grep -q 'connections' \
   && echo "PASS /connections" || { echo "FAIL /connections" >&2; exit 1; }
+curl -s --max-time 5 http://127.0.0.1:19090/rules | grep -q '"proxy":"DIRECT"' \
+  && echo "PASS /rules shape" || { echo "FAIL /rules shape" >&2; exit 1; }
+curl -s --max-time 5 "http://127.0.0.1:19090/proxies/missing/delay?url=http%3A%2F%2Flocalhost%3A${TARGET_PORT}%2Findex.html&timeout=1000" -o /dev/null -w '%{http_code}' | grep -q '504' \
+  && echo "PASS /proxies delay failure" || { echo "FAIL /proxies delay failure" >&2; exit 1; }
+curl -s --max-time 5 -X PATCH -H 'content-type: application/json' -d '{"mode":"direct"}' \
+  http://127.0.0.1:19090/configs | grep -q '"mode":"direct"' \
+  && echo "PASS PATCH /configs" || { echo "FAIL PATCH /configs" >&2; exit 1; }
+curl -s --max-time 5 http://127.0.0.1:19090/configs | grep -q '"tun"' \
+  && echo "PASS /configs tun state" || { echo "FAIL /configs tun state" >&2; exit 1; }
 
 echo "ALL SMOKE CHECKS PASSED"

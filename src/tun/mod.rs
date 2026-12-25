@@ -21,6 +21,11 @@ pub mod stack;
 pub mod tcp;
 pub mod udp;
 
+/// Linux owns the device and the routes; Android receives them from
+/// VpnService, so the module is not compiled into the mobile build.
+#[cfg(all(target_os = "linux", not(target_os = "android")))]
+pub mod linux;
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct TunOptions {
     #[serde(default = "default_mtu")]
