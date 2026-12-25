@@ -56,7 +56,14 @@ impl AppState {
         let path = self.config_path.read().await.clone();
         let config = Config::load(&path)?;
         let data_dir = path.parent().unwrap_or_else(|| Path::new("."));
-        *self.engine.write().await = Arc::new(Engine::new(config, self.traffic.clone(), data_dir).await);
+        let engine = Arc::new(Engine::new(config, self.traffic.clone(), data_dir).await);
+        #[cfg(all(target_os = "linux", not(target_os = "android")))]
+        let tun_enabled = engine.config.tun.as_ref().map(|tun| tun.enable).unwrap_or(false);
+        *self.engine.write().await = engine.clone();
+        #[cfg(all(target_os = "linux", not(target_os = "android")))]
+        if tun_enabled {
+            crate::tun::linux::restart(engine).await;
+        }
         tracing::info!("configuration reloaded from {}", path.display());
         Ok(())
     }
@@ -92,12 +99,15 @@ pub async fn spawn_listeners(state: Arc<AppState>) -> Vec<JoinHandle<()>> {
     let engine = state.engine.read().await.clone();
     let config = &engine.config;
     let host = if config.allow_lan { "0.0.0.0" } else { "127.0.0.1" };
+    // mihomo treats 0 as "listener off"; binding it would open an ephemeral
+    // port instead, which the fnOS package's `port: 0` would turn into a
+    // second proxy that nothing asked for.
     let mut specs: Vec<(&'static str, u16)> = Vec::new();
-    if let Some(p) = config.socks_port { specs.push(("socks5", p)); }
-    if let Some(p) = config.port { specs.push(("http", p)); }
-    if let Some(p) = config.mixed_port { specs.push(("mixed", p)); }
-    if let Some(p) = config.redir_port { specs.push(("redir", p)); }
-    if let Some(p) = config.tproxy_port { specs.push(("tproxy", p)); }
+    if let Some(p) = config.socks_port.filter(|p| *p > 0) { specs.push(("socks5", p)); }
+    if let Some(p) = config.port.filter(|p| *p > 0) { specs.push(("http", p)); }
+    if let Some(p) = config.mixed_port.filter(|p| *p > 0) { specs.push(("mixed", p)); }
+    if let Some(p) = config.redir_port.filter(|p| *p > 0) { specs.push(("redir", p)); }
+    if let Some(p) = config.tproxy_port.filter(|p| *p > 0) { specs.push(("tproxy", p)); }
     let controller = config.external_controller.clone();
     drop(engine);
 
@@ -138,5 +148,16 @@ pub async fn spawn_listeners(state: Arc<AppState>) -> Vec<JoinHandle<()>> {
             }
         }));
     }
+
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    {
+        let engine = live_engine(&state).await;
+        if let Some(tun) = engine.config.tun.clone().filter(|tun| tun.enable) {
+            if let Err(e) = crate::tun::linux::start(&tun, engine).await {
+                tracing::error!("TUN inbound failed to start: {}", e);
+            }
+        }
+    }
+
     handles
 }

@@ -113,9 +113,14 @@ async fn main() -> anyhow::Result<()> {
     let _listener_handles = skyward_core::spawn_listeners(state.clone()).await;
 
     let mut hup = signal(SignalKind::hangup())?;
+    let mut term = signal(SignalKind::terminate())?;
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
+                tracing::info!("shutting down");
+                break;
+            }
+            _ = term.recv() => {
                 tracing::info!("shutting down");
                 break;
             }
@@ -126,5 +131,9 @@ async fn main() -> anyhow::Result<()> {
             }
         }
     }
+    // SIGTERM/SIGINT end the process without running destructors, so the TUN
+    // routes are removed here; leaving them behind would black-hole the host.
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    skyward_core::tun::linux::stop().await;
     Ok(())
 }

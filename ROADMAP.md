@@ -70,10 +70,10 @@ or `rustls`), a `TLS` connector abstraction, and a UUID/TLV codec layer.
 - [x] Linux transparent proxy inbounds — REDIRECT (`SO_ORIGINAL_DST`) and
   TPROXY (`IP_TRANSPARENT`) TCP, feeding the existing tunnel
   (`src/inbound/transparent.rs`). Firewall rules are operator-managed.
-- [ ] TUN inbound (system + smoltcp userspace stack)
+- [x] TUN inbound on Linux — device creation, address, policy routing (table 2022), `SO_MARK` bypass, teardown (`src/tun/linux.rs`)
 - [ ] UDP full-cone NAT for all UDP-capable protocols
 - [ ] Interface binding, routing marks, dialer options
-- [ ] Automatic iptables/nftables rule management
+- [ ] Automatic iptables/nftables rule management (the TUN rules are managed; redir/tproxy are not)
 
 ## Phase 7 — FFI & application integration
 
@@ -97,7 +97,7 @@ or `rustls`), a `TLS` connector abstraction, and a UUID/TLV codec layer.
 ## Phase 6 — controller & operations
 
 - [x] `/connections` live listing and WebSocket `/traffic` stream (1 Hz)
-- [ ] Full REST API parity (45 routes, config GET/PUT, `/logs`, DoH, `/ui`)
+- [ ] Full REST API parity (45 routes, `/logs`, DoH, `/ui`); delay tests and `PATCH /configs` are in
 - [ ] Geo data auto-update, rule/provider health checks
 - [ ] TLS for the external controller, unix socket / named pipe listeners
 - [ ] `convert-ruleset`, `generate`, `age` subcommands

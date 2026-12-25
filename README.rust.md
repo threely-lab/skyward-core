@@ -134,6 +134,8 @@ CLI flags mirror the Go binary where practical:
 | DELETE | `/connections` | (reserved) close connections |
 | PUT | `/mode?name=<rule\|direct\|global>` | switch mode |
 | PUT | `/proxies/<group>?name=<member>` | select a group member |
+| GET | `/proxies/<name>/delay?url=<url>&timeout=<ms>` | latency through one outbound |
+| PATCH | `/configs` | switch mode (`{"mode":"rule"}`), mihomo-compatible |
 | PUT | `/configs` | reload config from disk (same as SIGHUP) |
 
 Authentication: set `secret` in the config and send `Authorization: Bearer <secret>`

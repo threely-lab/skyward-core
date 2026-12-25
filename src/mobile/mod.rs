@@ -828,7 +828,7 @@ fn handle_test_delay(call: &MethodCall) -> Vec<u8> {
     ok(&call.id, block_on(future).unwrap_or_else(|_| json!({"value": -2})))
 }
 
-async fn measure_delay(
+pub(crate) async fn measure_delay(
     engine: &std::sync::Arc<crate::tunnel::Engine>,
     name: &str,
     url: &str,

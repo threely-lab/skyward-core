@@ -132,3 +132,20 @@ rules:
   - IP-CIDR,10.0.0.0/8,DIRECT
   - IP-CIDR,192.168.0.0/16,DIRECT
   - MATCH,DIRECT
+
+# TUN inbound. On Linux the kernel creates /dev/net/tun, assigns the address
+# and steers traffic with rules in table 2022 (see src/tun/linux.rs). Android
+# passes the descriptor in from VpnService instead and ignores this block.
+tun:
+  enable: false
+  interface-name: skyward
+  mtu: 9000
+  route-address:
+    - 0.0.0.0/0
+  route-exclude-address:
+    - 192.168.0.0/16
+  # Capture host-generated traffic only; drop this list to capture everything.
+  include-interface:
+    - lo
+  dns-hijack:
+    - any:53

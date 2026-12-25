@@ -74,6 +74,9 @@ jobs:
       - name: End-to-end proxy smoke test
         run: bash scripts/smoke.sh ./target/release/skyward-core
 
+      - name: Linux TUN smoke test
+        run: sudo -E bash scripts/tun-smoke.sh ./target/release/skyward-core
+
       - name: Upload release binary
         uses: actions/upload-artifact@v4
         with:

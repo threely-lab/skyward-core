@@ -92,6 +92,7 @@ async fn route(req: Request<Body>, state: Arc<AppState>) -> Response<Body> {
 
         (Method::GET, "/configs") => {
             let engine = crate::live_engine(&state).await;
+            let tun = engine.config.tun.as_ref().map(|tun| tun.enable).unwrap_or(false);
             json(StatusCode::OK, serde_json::json!({
                 "mode": engine.mode.read().await.clone(),
                 "allow_lan": engine.config.allow_lan,
@@ -101,6 +102,7 @@ async fn route(req: Request<Body>, state: Arc<AppState>) -> Response<Body> {
                 "rules": engine.rules.rules.len(),
                 "proxies": engine.outbounds.outbounds.len(),
                 "groups": engine.outbounds.groups.len(),
+                "tun": { "enable": tun },
             }))
         }
 
@@ -121,7 +123,19 @@ async fn route(req: Request<Body>, state: Arc<AppState>) -> Response<Body> {
 
         (Method::GET, "/rules") => {
             let engine = crate::live_engine(&state).await;
-            let rules: Vec<&str> = engine.rules.rules.iter().map(|r| r.raw.as_str()).collect();
+            let rules: Vec<serde_json::Value> = engine
+                .rules
+                .rules
+                .iter()
+                .map(|rule| {
+                    let fields = rule_fields(&rule.raw);
+                    serde_json::json!({
+                        "type": fields.0,
+                        "payload": fields.1,
+                        "proxy": fields.2,
+                    })
+                })
+                .collect();
             json(StatusCode::OK, serde_json::json!(rules))
         }
 
@@ -131,12 +145,22 @@ async fn route(req: Request<Body>, state: Arc<AppState>) -> Response<Body> {
         }
 
         (Method::GET, "/connections") => {
-            let items = crate::live_engine(&state).await.connections.snapshot().await;
-            json(StatusCode::OK, serde_json::json!({ "connections": items }))
+            let snapshot = crate::live_engine(&state).await.connections.snapshot_json().await;
+            json(StatusCode::OK, snapshot)
         }
 
         (Method::DELETE, "/connections") => {
             json(StatusCode::OK, serde_json::json!({ "status": "ok" }))
+        }
+
+        (Method::DELETE, p) if p.starts_with("/connections/") && p.len() > 13 => {
+            let id = percent_decode(&p["/connections/".len()..]);
+            let engine = crate::live_engine(&state).await;
+            if engine.connections.close(&id).await {
+                json(StatusCode::OK, serde_json::json!({ "status": "ok" }))
+            } else {
+                json(StatusCode::NOT_FOUND, serde_json::json!({ "error": "unknown connection" }))
+            }
         }
 
         (Method::PUT, "/configs") => {
@@ -192,6 +216,37 @@ async fn route(req: Request<Body>, state: Arc<AppState>) -> Response<Body> {
             }
         }
 
+        (Method::GET, p) if p.starts_with("/proxies/") && p.ends_with("/delay") && p.len() > 15 => {
+            let name = percent_decode(&p["/proxies/".len()..p.len() - "/delay".len()]);
+            let url = query_param(query.as_deref(), "url")
+                .map(|url| percent_decode(&url))
+                .filter(|url| !url.is_empty())
+                .unwrap_or_else(|| "http://www.gstatic.com/generate_204".to_string());
+            let timeout = query_param(query.as_deref(), "timeout")
+                .and_then(|value| value.parse::<i64>().ok())
+                .unwrap_or(5000);
+            let engine = crate::live_engine(&state).await;
+            match crate::mobile::measure_delay(&engine, &name, &url, timeout).await {
+                Some(delay) => json(StatusCode::OK, serde_json::json!({ "delay": delay })),
+                None => json(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    serde_json::json!({ "message": format!("{} test failed", name) }),
+                ),
+            }
+        }
+
+        (Method::PATCH, "/configs") => {
+            let Some(name) = body_field(&body_bytes, "mode") else {
+                return json(StatusCode::BAD_REQUEST, serde_json::json!({ "error": "invalid mode" }));
+            };
+            if !["rule", "direct", "global"].contains(&name.as_str()) {
+                return json(StatusCode::BAD_REQUEST, serde_json::json!({ "error": "invalid mode" }));
+            }
+            let engine = crate::live_engine(&state).await;
+            *engine.mode.write().await = name.clone();
+            json(StatusCode::OK, serde_json::json!({ "mode": name }))
+        }
+
         _ => json(StatusCode::NOT_FOUND, serde_json::json!({ "error": "not found" })),
     }
 }
@@ -220,6 +275,53 @@ fn query_param(query: Option<&str>, key: &str) -> Option<String> {
 fn body_field(bytes: &[u8], field: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
     value.get(field)?.as_str().map(str::to_string)
+}
+
+/// mihomo's `/rules` entries are objects; the engine stores the raw
+/// `TYPE,payload,proxy` line, so split it back apart for the controller.
+fn rule_fields(raw: &str) -> (String, String, String) {
+    let mut parts = raw.split(',').map(str::trim);
+    let kind = parts.next().unwrap_or_default().to_string();
+    let first = parts.next().unwrap_or_default().to_string();
+    let second = parts.next().unwrap_or_default().to_string();
+    if kind.eq_ignore_ascii_case("match") {
+        (kind, String::new(), first)
+    } else {
+        (kind, first, second)
+    }
+}
+
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'%' if index + 2 < bytes.len() => {
+                let high = (bytes[index + 1] as char).to_digit(16);
+                let low = (bytes[index + 2] as char).to_digit(16);
+                match (high, low) {
+                    (Some(high), Some(low)) => {
+                        out.push((high * 16 + low) as u8);
+                        index += 3;
+                    }
+                    _ => {
+                        out.push(bytes[index]);
+                        index += 1;
+                    }
+                }
+            }
+            b'+' => {
+                out.push(b' ');
+                index += 1;
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn json(status: StatusCode, value: serde_json::Value) -> Response<Body> {
@@ -270,5 +372,29 @@ async fn stream_traffic(upgraded: hyper::upgrade::Upgraded, traffic: crate::comm
             }
         }
         previous = current;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_rule_lines_into_mihomo_fields() {
+        assert_eq!(
+            rule_fields("DOMAIN-SUFFIX,example.com,PROXY"),
+            ("DOMAIN-SUFFIX".to_string(), "example.com".to_string(), "PROXY".to_string())
+        );
+        assert_eq!(
+            rule_fields("MATCH,DIRECT"),
+            ("MATCH".to_string(), String::new(), "DIRECT".to_string())
+        );
+    }
+
+    #[test]
+    fn decodes_percent_escapes_in_node_names() {
+        assert_eq!(percent_decode("%E9%A6%99%E6%B8%AF+01"), "香港 01");
+        assert_eq!(percent_decode("plain"), "plain");
+        assert_eq!(percent_decode("bad%zz"), "bad%zz");
     }
 }
