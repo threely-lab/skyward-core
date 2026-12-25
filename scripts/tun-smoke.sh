@@ -64,7 +64,7 @@ CORE_PID=$!
 
 ready=0
 for _ in $(seq 1 60); do
-  if ip link show "$IFACE" >/dev/null 2>&1; then
+  if ip route show table 2022 2>/dev/null | grep -q "default dev $IFACE"; then
     ready=1
     break
   fi
@@ -73,7 +73,7 @@ for _ in $(seq 1 60); do
   fi
   sleep 0.25
 done
-[[ "$ready" == 1 ]] || fail "TUN device was not created"
+[[ "$ready" == 1 ]] || fail "default route never appeared in table 2022"
 
 ip link show "$IFACE" | grep -q 'state UP\|UP' || fail "device is not up"
 ip addr show dev "$IFACE" | grep -q '198.18.0.1/16' || fail "device address missing"

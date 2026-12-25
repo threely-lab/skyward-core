@@ -161,20 +161,6 @@ fn create(section: &TunSection) -> io::Result<Interface> {
     }
 
     let table = ROUTE_TABLE.to_string();
-    priority = CAPTURE_PRIORITY;
-    if section.include_interface.is_empty() {
-        add_rule(&mut interface, priority, &["lookup", table.as_str()])?;
-    } else {
-        for source in &section.include_interface {
-            add_rule(
-                &mut interface,
-                priority,
-                &["iif", source.as_str(), "lookup", table.as_str()],
-            )?;
-            priority += 1;
-        }
-    }
-
     let routes = if section.route_address.is_empty() {
         vec!["0.0.0.0/0".to_string()]
     } else {
@@ -190,6 +176,22 @@ fn create(section: &TunSection) -> io::Result<Interface> {
             "table",
             table.as_str(),
         ])?;
+    }
+
+    // Capture last: a rule that points at an empty table would black-hole the
+    // host for as long as the setup takes.
+    priority = CAPTURE_PRIORITY;
+    if section.include_interface.is_empty() {
+        add_rule(&mut interface, priority, &["lookup", table.as_str()])?;
+    } else {
+        for source in &section.include_interface {
+            add_rule(
+                &mut interface,
+                priority,
+                &["iif", source.as_str(), "lookup", table.as_str()],
+            )?;
+            priority += 1;
+        }
     }
     Ok(interface)
 }
