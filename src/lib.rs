@@ -99,12 +99,15 @@ pub async fn spawn_listeners(state: Arc<AppState>) -> Vec<JoinHandle<()>> {
     let engine = state.engine.read().await.clone();
     let config = &engine.config;
     let host = if config.allow_lan { "0.0.0.0" } else { "127.0.0.1" };
+    // mihomo treats 0 as "listener off"; binding it would open an ephemeral
+    // port instead, which the fnOS package's `port: 0` would turn into a
+    // second proxy that nothing asked for.
     let mut specs: Vec<(&'static str, u16)> = Vec::new();
-    if let Some(p) = config.socks_port { specs.push(("socks5", p)); }
-    if let Some(p) = config.port { specs.push(("http", p)); }
-    if let Some(p) = config.mixed_port { specs.push(("mixed", p)); }
-    if let Some(p) = config.redir_port { specs.push(("redir", p)); }
-    if let Some(p) = config.tproxy_port { specs.push(("tproxy", p)); }
+    if let Some(p) = config.socks_port.filter(|p| *p > 0) { specs.push(("socks5", p)); }
+    if let Some(p) = config.port.filter(|p| *p > 0) { specs.push(("http", p)); }
+    if let Some(p) = config.mixed_port.filter(|p| *p > 0) { specs.push(("mixed", p)); }
+    if let Some(p) = config.redir_port.filter(|p| *p > 0) { specs.push(("redir", p)); }
+    if let Some(p) = config.tproxy_port.filter(|p| *p > 0) { specs.push(("tproxy", p)); }
     let controller = config.external_controller.clone();
     drop(engine);
 
