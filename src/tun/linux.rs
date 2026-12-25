@@ -12,6 +12,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io;
+use std::net::IpAddr;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -111,6 +112,15 @@ fn open_device(name: &str) -> io::Result<File> {
     Ok(file)
 }
 
+fn is_ipv4(network: &str) -> bool {
+    network
+        .split('/')
+        .next()
+        .and_then(|address| address.parse::<IpAddr>().ok())
+        .map(|address| address.is_ipv4())
+        .unwrap_or(false)
+}
+
 fn add_rule(interface: &mut Interface, priority: u32, selector: &[&str]) -> io::Result<()> {
     let priority_text = priority.to_string();
     let mut args = vec!["rule", "add", "priority", priority_text.as_str()];
@@ -151,6 +161,9 @@ fn create(section: &TunSection) -> io::Result<Interface> {
         "224.0.0.0/4".to_string(),
     ];
     excluded.extend(section.route_exclude_address.iter().cloned());
+    // The stack is IPv4-only, and a v6 prefix handed to `ip rule` without
+    // `-6` aborts the whole setup — skip those entries instead of failing.
+    excluded.retain(|network| is_ipv4(network));
     for network in excluded {
         add_rule(
             &mut interface,
@@ -166,7 +179,7 @@ fn create(section: &TunSection) -> io::Result<Interface> {
     } else {
         section.route_address.clone()
     };
-    for network in routes {
+    for network in routes.into_iter().filter(|network| is_ipv4(network)) {
         run_ip(&[
             "route",
             "replace",
